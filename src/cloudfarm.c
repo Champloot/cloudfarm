@@ -1,21 +1,18 @@
-// cloudfarm: a typing game about a crocodile and a mountain.
+// cloudfarm: a game about a mountain that makes clouds.
 //
 // Inside the mountain corn grows under holes that let the sun in. Ripe
-// cobs fly to a shelf and stack up, each with a word on it: type the word to
-// pick the cob up (any cob; the ones above fall). Bats steal cobs. Carry the cobs
-// to the cauldron (":cook") and type the recipe step by step: the corn
-// turns into clouds (☁).
+// cobs fly to a shelf and stack up. You (and later your golems) pick them
+// up by yourself; with a full basket you go to the cauldron and cook:
+// keep the pointer in the red zone that rolls along the bar (l / r or the
+// arrows), and the corn turns into clouds (☁). Bats steal cobs from the
+// shelf; an owl on a perch scares them off at night.
 //
-// Outside there are three places to go for a short trip, each with its
-// own kind of typing: the mine (speed) gives ore, the forest (reaction)
-// gives wood and maybe an owl, the swamp (memory) gives reed.
+// In the temple (":temple") you pray for plans and blessings: type the
+// prayer, pay in clouds. Things from plans are built at home from ore,
+// wood and reed, and those come from trips, where you type: the mine
+// (speed), the forest (reaction, and maybe an owl), the swamp (memory).
 //
-// Plans for new things are bought with clouds; the things themselves are
-// made of ore, wood and reed: more holes, baskets, a bigger cauldron,
-// golems that carry and cook by themselves, a perch for the owl (it
-// scares bats off) and a piano: play it and everything goes faster.
-//
-// Everything you type starts with a letter; commands start with ':'.
+// Commands start with ':'.
 
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
@@ -41,17 +38,16 @@
 static struct {
     // the mountain
     double grow_min, grow_max;      // seconds for a stalk to grow a cob
-    double day_secs, night_secs, night_grow;   // a day, a night; corn grows slower at night
-    double stacks, stack_max, fall_speed, fly_secs;   // the shelf: stacks of cobs
-    double golem_type;              // letters a second a golem types
-    double word_min, word_max;      // letters in a cob's word
-    double basket, basket_add;      // cobs you can carry; + per basket
+    double day_secs, night_secs, night_grow;
+    double stacks, stack_max, fall_speed, fly_secs;
+    double basket, basket_add;      // cobs you carry; + per basket
+    double walk_speed, pick_secs;   // columns a second; seconds to take a cob
     double cob_value;               // clouds a cob gives, cooked perfectly
-    double cook_steps, step_secs;   // the recipe: steps, seconds for each
-    double cauldron_mult;           // each bigger cauldron: x this
+    double cook_secs, bar_w, zone_w, zone_speed, ptr_step;
+    double cauldron_mult;
     double bat_min, bat_max, bat_fly, owl_scare;
     // golems
-    double golem_batch, golem_speed, golem_cook, golem_quality;
+    double golem_batch, golem_cook, golem_quality;
     // the piano
     double piano_boost, piano_decay, piano_hit, note_speed, note_every, note_lead;
     // trips
@@ -62,12 +58,13 @@ static struct {
     // other
     double goal, autosave_secs, speed;
 } cfg = {
-    .grow_min = 6, .grow_max = 10, .word_min = 3, .word_max = 6,
+    .grow_min = 6, .grow_max = 10,
     .day_secs = 300, .night_secs = 300, .night_grow = 0.5,
-    .stacks = 4, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6, .golem_type = 2,
-    .basket = 5, .basket_add = 3, .cob_value = 5, .cook_steps = 4, .step_secs = 4,
+    .stacks = 4, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6,
+    .basket = 5, .basket_add = 3, .walk_speed = 8, .pick_secs = 0.5,
+    .cob_value = 5, .cook_secs = 10, .bar_w = 40, .zone_w = 9, .zone_speed = 9, .ptr_step = 2,
     .cauldron_mult = 1.5, .bat_min = 12, .bat_max = 22, .bat_fly = 3.5, .owl_scare = 0.8,
-    .golem_batch = 5, .golem_speed = 8, .golem_cook = 6, .golem_quality = 0.6,
+    .golem_batch = 5, .golem_cook = 6, .golem_quality = 0.6,
     .piano_boost = 1, .piano_decay = 1, .piano_hit = 3, .note_speed = 20, .note_every = 0.7, .note_lead = 3,
     .trip_secs = 40,
     .mine_every = 0.9, .mine_life = 3.2, .mine_max = 4,
@@ -76,13 +73,14 @@ static struct {
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
-// Things to build. A plan costs clouds (once); each one built costs ore,
-// wood and reed, x growth for every one already built.
+// Things to build. Their plan is prayed for in the temple (clouds, once);
+// each one built at home costs ore, wood and reed, x growth for every one
+// already built.
 enum { HOLE, BASKET, GOLEM, CAULDRON, PERCH, PIANO, NITEMS };
 typedef struct {
     const char *name, *what;
-    double plan;                  // clouds for the plan
-    double ore, wood, reed;       // to build the first one
+    double plan;
+    double ore, wood, reed;
     double growth;
     int max;
     int has_plan, n;
@@ -92,29 +90,43 @@ static Item items[NITEMS] = {
     [BASKET]   = {"basket",   "carry more cobs at once",                     20, 0, 3, 3, 1.5, 5, 0, 0},
     [GOLEM]    = {"golem",    "picks cobs up and cooks them by itself",      80, 4, 3, 0, 1.6, 3, 0, 0},
     [CAULDRON] = {"cauldron", "a bigger cauldron: more clouds a cob",        60, 5, 0, 2, 2.0, 3, 0, 0},
-    [PERCH]    = {"perch",    "a perch for the owl: it scares bats off",     40, 0, 4, 0, 1.0, 1, 0, 0},
+    [PERCH]    = {"perch",    "a perch for the owl: it scares bats off at night", 40, 0, 4, 0, 1.0, 1, 0, 0},
     [PIANO]    = {"piano",    "play it: everything goes faster",            150, 2, 6, 4, 1.0, 1, 0, 0},
+};
+
+// Blessings: prayed for in the temple, paid in clouds, work at once.
+enum { FEET, HANDS, SOIL, NBLESS };
+typedef struct {
+    const char *name, *prayer, *what;
+    double cost, growth, step;      // step: what one level gives
+    int max, n;
+} Blessing;
+static Blessing bless[NBLESS] = {
+    [FEET]  = {"feet",  "pray for swift feet",   "you walk %.0f%% faster",              40, 2, 0.25, 5, 0},
+    [HANDS] = {"hands", "pray for steady hands", "the red zone in the cauldron is %.0f wider", 50, 2, 2, 4, 0},
+    [SOIL]  = {"soil",  "pray for rich soil",    "corn grows %.0f%% faster",            60, 2, 0.2, 5, 0},
 };
 
 static void cfg_set(const char *key, double v) {
     static const struct { const char *k; double *p; } keys[] = {
 #define K(x) {#x, &cfg.x}
-        K(grow_min), K(grow_max), K(word_min), K(word_max), K(day_secs), K(night_secs), K(night_grow),
-        K(stacks), K(stack_max), K(fall_speed), K(fly_secs), K(golem_type), K(basket), K(basket_add),
-        K(cob_value), K(cook_steps), K(step_secs), K(cauldron_mult), K(bat_min), K(bat_max), K(bat_fly),
-        K(owl_scare), K(golem_batch), K(golem_speed), K(golem_cook), K(golem_quality), K(piano_boost),
-        K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead), K(trip_secs), K(mine_every),
-        K(mine_life), K(mine_max), K(forest_every), K(forest_slow), K(forest_fast), K(owl_chance),
-        K(swamp_show), K(swamp_answer), K(goal), K(autosave_secs), K(speed),
+        K(grow_min), K(grow_max), K(day_secs), K(night_secs), K(night_grow), K(stacks), K(stack_max),
+        K(fall_speed), K(fly_secs), K(basket), K(basket_add), K(walk_speed), K(pick_secs), K(cob_value),
+        K(cook_secs), K(bar_w), K(zone_w), K(zone_speed), K(ptr_step), K(cauldron_mult), K(bat_min),
+        K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality),
+        K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
+        K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_answer), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
         if (!strcmp(key, keys[i].k)) { *keys[i].p = v; return; }
-    const char *dot = strchr(key, '.');           // hole.plan, golem.ore ...
-    if (dot)
+    const char *dot = strchr(key, '.');           // hole.plan, golem.ore, feet.cost ...
+    if (dot) {
+        size_t n = (size_t)(dot - key);
+        const char *f = dot + 1;
         for (int i = 0; i < NITEMS; i++)
-            if (strlen(items[i].name) == (size_t)(dot - key) && !strncmp(key, items[i].name, (size_t)(dot - key))) {
-                const char *f = dot + 1;
+            if (strlen(items[i].name) == n && !strncmp(key, items[i].name, n)) {
                 if (!strcmp(f, "plan")) { items[i].plan = v; return; }
                 if (!strcmp(f, "ore")) { items[i].ore = v; return; }
                 if (!strcmp(f, "wood")) { items[i].wood = v; return; }
@@ -122,6 +134,14 @@ static void cfg_set(const char *key, double v) {
                 if (!strcmp(f, "growth")) { items[i].growth = v; return; }
                 if (!strcmp(f, "max")) { items[i].max = (int)v; return; }
             }
+        for (int i = 0; i < NBLESS; i++)
+            if (strlen(bless[i].name) == n && !strncmp(key, bless[i].name, n)) {
+                if (!strcmp(f, "cost")) { bless[i].cost = v; return; }
+                if (!strcmp(f, "growth")) { bless[i].growth = v; return; }
+                if (!strcmp(f, "step")) { bless[i].step = v; return; }
+                if (!strcmp(f, "max")) { bless[i].max = (int)v; return; }
+            }
+    }
     fprintf(stderr, "cloudfarm.ini: unknown key '%s' (ignored)\n", key);
 }
 
@@ -173,9 +193,9 @@ static void cfg_load(void) {
 static struct {
     double clouds, total;
     double ore, wood, reed;
-    int carried;                  // cobs in your hands
+    int carried;                  // cobs in your basket
     int owl;                      // the owl is tamed (it needs a perch to help)
-    int won;                      // the goal was reached once
+    int won;
     double time;                  // game time played: day and night go by it
     long cobs, cooked, stolen, scared, trips, typos;
 } st;
@@ -183,32 +203,36 @@ static struct {
 typedef struct { double grown; double need; int ripe; } Stalk;
 // A cob on the shelf. h is the height it is drawn at: when a cob below is
 // taken, h is above its place and it falls down to it.
-typedef struct { char word[WLEN]; int id; double h; double flew_at; int from; } Cob;
+typedef struct { int id; double h; double flew_at; int from; } Cob;
 typedef struct { Cob c[STACK_MAX]; int n; } Stack;
-typedef struct { int on; double x, y, x0, y0, t0; int cob; int leaving; int scared; } Bat;   // cob: an id
-// a golem: walks to the shelf, types cobs' words, carries them back, cooks
-typedef struct { int state; double x; int load; double until; int target; double typed; } Golem;
-enum { G_IDLE, G_GO, G_TYPE, G_BACK, G_COOK };
+typedef struct { int on; double x, y, x0, y0, t0; int cob; int leaving; int scared; } Bat;
+
+// A worker: you or a golem. Walks to the shelf, takes cobs, carries them
+// to the cauldron, cooks (you: the zone game; a golem: by itself).
+enum { W_IDLE, W_PICK, W_BACK, W_COOK, W_WAIT };   // W_WAIT: you, at the cauldron, while you are away
+typedef struct { int state; double x; int load; double until; int target; double taking; } Worker;
 
 static Stalk stalks[MAXHOLES];
 static Stack stacks[NSTACKS];
 static int next_id = 1;
 static Bat bats[MAXBATS];
-static Golem golems[MAXGOLEMS];
+static Worker me;                     // me.load is st.carried
+static Worker golems[MAXGOLEMS];
 static double next_bat;
 
 // the cauldron: you cooking
 static struct {
-    int on, step, steps, good, load;
-    char text[WLEN];
-    double step_until;
-    double done_at; double result;      // for the "+N☁" afterwards
+    int on, load;
+    double left;                      // seconds of cooking left
+    double ptr, zone, zv, turn_at;    // the pointer, the zone's middle and speed
+    double in, total;                 // seconds in the zone / in all
+    double done_at, result;
 } cook;
 
 // the piano
 static struct {
     int on;
-    double music;                       // seconds of boost left
+    double music;
     double next_note;
     struct { char ch; double x; int on; } notes[16];
     int hits, misses;
@@ -223,11 +247,11 @@ static struct {
     Thing things[8];
     int got;
     int owl_found;
-    // the swamp: one word at a time
     char sw[WLEN]; double sw_born; int sw_on; double sw_next;
     int finished; double finished_at;
 } trip;
 
+static int in_temple;
 static double gclock;
 static char buf[WLEN + 8];
 static int blen;
@@ -270,6 +294,10 @@ static int holes(void) { return 1 + items[HOLE].n; }
 static double boost(void) { return piano.music > 0 ? 1 + cfg.piano_boost : 1; }
 static double cauldron(void) { return pow(cfg.cauldron_mult, items[CAULDRON].n); }
 static int capacity(void) { return (int)(cfg.basket + cfg.basket_add * items[BASKET].n); }
+static double feet(void) { return 1 + bless[FEET].step * bless[FEET].n; }
+static double zone_w(void) { return cfg.zone_w + bless[HANDS].step * bless[HANDS].n; }
+static double soil(void) { return 1 + bless[SOIL].step * bless[SOIL].n; }
+static int at_home(void) { return !trip.place && !in_temple && !piano.on; }
 
 // ---------------------------------------------------------------- save
 
@@ -297,6 +325,7 @@ static void save(void) {
             st.clouds, st.total, st.ore, st.wood, st.reed, st.carried, st.owl, st.won,
             st.cobs, st.cooked, st.stolen, st.scared, st.trips, st.typos, st.time);
     for (int i = 0; i < NITEMS; i++) fprintf(f, "item %s %d %d\n", items[i].name, items[i].has_plan, items[i].n);
+    for (int i = 0; i < NBLESS; i++) fprintf(f, "bless %s %d\n", bless[i].name, bless[i].n);
     if (fclose(f) == 0) rename(tmp, save_path);
 }
 
@@ -312,6 +341,11 @@ static void load(void) {
                 if (!strcmp(k, items[i].name)) { items[i].has_plan = p != 0; items[i].n = n < 0 ? 0 : n > items[i].max ? items[i].max : n; }
             continue;
         }
+        if (sscanf(line, "bless %63s %d", k, &n) == 2) {
+            for (int i = 0; i < NBLESS; i++)
+                if (!strcmp(k, bless[i].name)) bless[i].n = n < 0 ? 0 : n > bless[i].max ? bless[i].max : n;
+            continue;
+        }
         if (sscanf(line, "%63s %lf", k, &v) != 2) continue;
 #define L(name, field) else if (!strcmp(k, name)) field
         if (0) ;
@@ -319,7 +353,8 @@ static void load(void) {
         L("ore", st.ore) = v; L("wood", st.wood) = v; L("reed", st.reed) = v;
         L("carried", st.carried) = (int)v; L("owl", st.owl) = v != 0; L("won", st.won) = v != 0;
         L("cobs", st.cobs) = (long)v; L("cooked", st.cooked) = (long)v; L("stolen", st.stolen) = (long)v;
-        L("scared", st.scared) = (long)v; L("trips", st.trips) = (long)v; L("typos", st.typos) = (long)v; L("time", st.time) = v;
+        L("scared", st.scared) = (long)v; L("trips", st.trips) = (long)v; L("typos", st.typos) = (long)v;
+        L("time", st.time) = v;
 #undef L
     }
     fclose(f);
@@ -327,18 +362,18 @@ static void load(void) {
 
 // ---------------------------------------------------------------- layout
 //
-//   0       ☁ 120 / 10000   ore 3  wood 2  reed 0   corn 2/5   ☀ day 4:12
+//   0       ☁ 120 / 10k   ore 3  wood 2  reed 0   corn 2/5   ☀ day 4:12
 //   1..3    the ceiling, with holes for the sun over the stalks
-//   ...     bats, the owl on its perch
-//   ..sh    stacks of cobs on the shelf (sh = g - 3)
-//   g-5..   the cauldron (left), golems walk under the shelf (g-1), stalks (right)
+//   4..     bats, the owl on its perch, the cooking bar
+//   ..sh    stacks of cobs on the shelf (sh = g - 4)
+//   g-5..   the cauldron (left), you and golems walk under the shelf (g-1), stalks (right)
 //   g       the floor
-//   g+1     plans and things to build
-//   g+2     places to go, other commands
+//   g+1     things to build (plans from the temple)
+//   g+2     places to go
 //   H-1     what you type
 
 static int ground(void) { return H - 4; }
-static int shelf(void) { return ground() - 3; }
+static int shelf(void) { return ground() - 4; }   // you walk under it
 #define CAULDRON_X 2
 #define SHELF_X 15
 #define STACK_W 10
@@ -359,6 +394,7 @@ static double phase_left(void) {
     double t = fmod(st.time, cfg.day_secs + cfg.night_secs);
     return t < cfg.day_secs ? cfg.day_secs - t : cfg.day_secs + cfg.night_secs - t;
 }
+static int home_x(int golem) { return golem < 0 ? CAULDRON_X + 11 : CAULDRON_X + 11 + 2 * (golem + 1); }
 
 // ---------------------------------------------------------------- the mountain
 
@@ -375,21 +411,6 @@ static int cobs_landed(void) {
     return n;
 }
 
-static int word_in_use(const char *w) {
-    for (int s = 0; s < NSTACKS; s++) for (int i = 0; i < stacks[s].n; i++) if (!strcmp(stacks[s].c[i].word, w)) return 1;
-    return 0;
-}
-
-static const char *cob_word(void) {
-    for (int tries = 0; tries < 3000; tries++) {
-        const char *w = WORDS[rand() % NWORDS];
-        int n = (int)strlen(w);
-        if (n < (int)cfg.word_min || n > (int)cfg.word_max) continue;
-        if (!word_in_use(w)) return w;
-    }
-    return WORDS[rand() % NWORDS];
-}
-
 // a ripe cob flies to the lowest stack; with the shelf full it waits on its stalk
 static int drop_cob(int st_i) {
     int best = -1;
@@ -397,8 +418,6 @@ static int drop_cob(int st_i) {
         if (stacks[s].n < stack_max() && (best < 0 || stacks[s].n < stacks[best].n || (stacks[s].n == stacks[best].n && rand() % 2))) best = s;
     if (best < 0) return 0;
     Cob *c = &stacks[best].c[stacks[best].n];
-    memset(c, 0, sizeof *c);
-    snprintf(c->word, WLEN, "%s", cob_word());
     c->id = next_id++;
     c->h = stacks[best].n;
     c->flew_at = gclock;
@@ -444,7 +463,7 @@ static void send_bat(void) {
         t->x0 = rand() % 2 ? 0 : W - 4;
         t->y0 = 5;
         t->t0 = gclock;
-        t->scared = owl_on_guard() && frand(0, 1) < cfg.owl_scare;   // the owl may scare it off on the way
+        t->scared = owl_on_guard() && frand(0, 1) < cfg.owl_scare;
         return;
     }
 }
@@ -456,7 +475,7 @@ static void bats_tick(void) {
         Bat *t = &bats[b];
         if (!t->on) continue;
         double k = (gclock - t->t0) / cfg.bat_fly;
-        if (t->leaving) {                           // up and out
+        if (t->leaving) {
             k = (gclock - t->t0) / 1.5;
             t->x = t->x0 + (t->x0 < W / 2 ? -1 : 1) * 30 * k;
             t->y = t->y0 - (t->y0 - 4) * k;
@@ -465,107 +484,154 @@ static void bats_tick(void) {
         }
         int s = 0, i = 0;
         Cob *c = find_cob(t->cob, &s, &i);
-        if (!c) { bat_leave(t); continue; }         // you took it first
+        if (!c) { bat_leave(t); continue; }         // somebody took it first
         double tx = stack_cx(s) - 1, ty = shelf() - 1 - c->h;
         t->x = t->x0 + (tx - t->x0) * k;
         t->y = t->y0 + (ty - t->y0) * k + sin(gclock * 6 + b) * 0.6;
-        if (t->scared && k > 0.5) {
-            bat_leave(t);
-            st.scared++;
-            say("the owl scared a bat off");
-            continue;
-        }
-        if (k >= 1) {
-            st.stolen++;
-            say("a bat stole \"%s\"", c->word);
-            take_cob(s, i);
-            bat_leave(t);
-        }
+        if (t->scared && k > 0.5) { bat_leave(t); st.scared++; say("the owl scared a bat off"); continue; }
+        if (k >= 1) { st.stolen++; say("a bat stole a cob"); take_cob(s, i); bat_leave(t); }
     }
 }
 
-static int golem_home(int i) { return CAULDRON_X + 11 + i * 2; }
-
-// is anybody else after this cob: another golem, or you (it starts with what you typed)
-static int cob_free(int id, int me) {
-    for (int i = 0; i < items[GOLEM].n; i++) if (i != me && golems[i].state == G_TYPE && golems[i].target == id) return 0;
-    Cob *c = find_cob(id, NULL, NULL);
-    return c && landed(c) && !(blen && !strncmp(c->word, buf, (size_t)blen));
+// is anybody else after this cob
+static int cob_taken_by_other(int id, Worker *w) {
+    if (&me != w && me.state == W_PICK && me.target == id) return 1;
+    for (int i = 0; i < items[GOLEM].n; i++) if (&golems[i] != w && golems[i].state == W_PICK && golems[i].target == id) return 1;
+    return 0;
 }
 
-static int golem_pick(int me) {                   // the top cob of the highest stack it can have
+static int pick_target(Worker *w) {               // the top cob of the highest stack nobody else is after
     int best = 0, besth = -1;
     for (int s = 0; s < nstacks(); s++)
         for (int i = stacks[s].n - 1; i >= 0; i--)
-            if (cob_free(stacks[s].c[i].id, me) && i > besth) { besth = i; best = stacks[s].c[i].id; break; }
+            if (landed(&stacks[s].c[i]) && !cob_taken_by_other(stacks[s].c[i].id, w)) {
+                if (i > besth) { besth = i; best = stacks[s].c[i].id; }
+                break;
+            }
     return best;
 }
 
-static void golems_tick(double dt) {
-    int claimed = 0;
-    for (int i = 0; i < items[GOLEM].n; i++) if (golems[i].state == G_GO || golems[i].state == G_TYPE) claimed += (int)cfg.golem_batch - golems[i].load;
-    for (int i = 0; i < items[GOLEM].n; i++) {
-        Golem *gm = &golems[i];
-        double v = cfg.golem_speed * boost() * dt;
-        if (gm->x == 0) gm->x = golem_home(i);
-        switch (gm->state) {
-        case G_IDLE:
-            if (cobs_landed() - claimed >= (int)cfg.golem_batch) { gm->state = G_GO; gm->target = 0; claimed += (int)cfg.golem_batch; }
-            break;
-        case G_GO:
-        case G_TYPE: {                              // walk to a cob and type its word
-            Cob *c = gm->target ? find_cob(gm->target, NULL, NULL) : NULL;
-            if (!c || !cob_free(gm->target, i)) {
-                gm->target = golem_pick(i);
-                gm->typed = 0;
-                gm->state = G_GO;
-                if (!gm->target) { gm->state = G_BACK; break; }   // nothing left: home (and cook what it has)
-                c = find_cob(gm->target, NULL, NULL);
+static void walk(Worker *w, double tx, double dt) {
+    double v = cfg.walk_speed * boost() * (w == &me ? feet() : 1) * dt;
+    if (w->x < tx) w->x = fmin(tx, w->x + v); else w->x = fmax(tx, w->x - v);
+}
+
+static void cook_start(void);
+
+// one worker. cap: how many it carries; batch: how many it waits for
+static void worker_tick(Worker *w, int golem, double dt) {
+    int cap = golem < 0 ? capacity() : (int)cfg.golem_batch;
+    if (w->x == 0) w->x = home_x(golem);
+    switch (w->state) {
+    case W_IDLE:                                  // you go as soon as there is corn; a golem waits for a batch
+        if (golem < 0 ? cobs_landed() > 0 : cobs_landed() >= cap) w->state = W_PICK, w->target = 0;
+        break;
+    case W_PICK: {
+        Cob *c = w->target ? find_cob(w->target, NULL, NULL) : NULL;
+        if (!c) {
+            w->target = pick_target(w);
+            w->taking = 0;
+            if (!w->target) {                     // nothing (left) on the shelf
+                if (golem >= 0 && w->load) w->state = W_BACK;
+                else if (golem >= 0) w->state = W_IDLE;
+                break;                            // you wait at the shelf for more
             }
-            int s = 0;
-            find_cob(gm->target, &s, NULL);
-            double tx = stack_cx(s) - 2;
-            if (fabs(gm->x - tx) > 0.5) { gm->x += gm->x < tx ? fmin(v, tx - gm->x) : -fmin(v, gm->x - tx); gm->state = G_GO; break; }
-            gm->state = G_TYPE;
-            gm->typed += cfg.golem_type * boost() * dt;
-            if (gm->typed >= (double)strlen(c->word)) {
-                int ss = 0, ii = 0;
-                find_cob(gm->target, &ss, &ii);
-                take_cob(ss, ii);
-                gm->load++;
-                gm->target = 0;
-                gm->typed = 0;
-                if (gm->load >= (int)cfg.golem_batch) gm->state = G_BACK;
-            }
-            break;
+            c = find_cob(w->target, NULL, NULL);
         }
-        case G_BACK:
-            gm->x -= v;
-            if (gm->x <= golem_home(i)) {
-                gm->x = golem_home(i);
-                if (gm->load) { gm->state = G_COOK; gm->until = gclock + cfg.golem_cook / boost(); }
-                else gm->state = G_IDLE;
-            }
-            break;
-        case G_COOK:
-            if (gclock >= gm->until) {
-                double r = gm->load * cfg.cob_value * cfg.golem_quality * cauldron();
-                st.clouds += r; st.total += r; st.cooked += gm->load;
-                gm->load = 0;
-                gm->state = G_IDLE;
-            }
-            break;
+        int s = 0, i = 0;
+        find_cob(w->target, &s, &i);
+        double tx = stack_cx(s) - 2;
+        if (fabs(w->x - tx) > 0.3) { walk(w, tx, dt); break; }
+        w->taking += dt * boost();
+        if (w->taking >= cfg.pick_secs) {
+            take_cob(s, i);
+            w->load++;
+            if (golem < 0) { st.carried = w->load; st.cobs++; }
+            w->target = 0;
+            if (w->load >= cap) w->state = W_BACK;
         }
+        break;
     }
+    case W_BACK:
+        walk(w, home_x(golem), dt);
+        if (fabs(w->x - home_x(golem)) < 0.3) {
+            if (golem >= 0) { w->state = W_COOK; w->until = gclock + cfg.golem_cook / boost(); }
+            else w->state = W_WAIT;
+        }
+        break;
+    case W_WAIT:                                  // you: cook once you are home
+        if (at_home()) { w->state = W_COOK; cook_start(); }
+        break;
+    case W_COOK:
+        if (golem >= 0 && gclock >= w->until) {
+            double r = w->load * cfg.cob_value * cfg.golem_quality * cauldron();
+            st.clouds += r; st.total += r; st.cooked += w->load;
+            w->load = 0;
+            w->state = W_IDLE;
+        }
+        break;
+    }
+}
+
+// ---------------------------------------------------------------- cooking
+//
+// A red zone rolls along the bar; l / r (or the arrows) move the pointer.
+// Clouds: cobs x value x (the share of time the pointer was in the zone).
+
+static void cook_start(void) {
+    cook.on = 1;
+    cook.load = st.carried;
+    cook.left = cfg.cook_secs;
+    cook.ptr = cfg.bar_w / 2;
+    cook.zone = cfg.bar_w / 2;
+    cook.zv = 0;
+    cook.turn_at = 0;
+    cook.in = cook.total = 0;
+}
+
+static void cook_finish(void) {
+    double q = cook.total > 0 ? cook.in / cook.total : 0;
+    double r = cook.load * cfg.cob_value * q * cauldron();
+    st.clouds += r; st.total += r; st.cooked += cook.load;
+    cook.on = 0;
+    cook.result = r;
+    cook.done_at = gclock;
+    st.carried = 0;
+    me.load = 0;
+    me.state = W_IDLE;
+    say("%d cobs cooked, %.0f%% of the time in the zone: +%s" CLOUD, cook.load, q * 100, num(r));
+}
+
+static void cook_tick(double dt) {
+    if (!cook.on) return;
+    if (!at_home()) return;                       // it waits while you are away
+    double half = zone_w() / 2, bw = cfg.bar_w;
+    if (gclock >= cook.turn_at) {                 // the zone changes its mind now and then
+        cook.zv = frand(-cfg.zone_speed, cfg.zone_speed);
+        cook.turn_at = gclock + frand(0.6, 1.4);
+    }
+    cook.zone += cook.zv * dt;
+    if (cook.zone < half) { cook.zone = half; cook.zv = fabs(cook.zv); }
+    if (cook.zone > bw - half) { cook.zone = bw - half; cook.zv = -fabs(cook.zv); }
+    cook.total += dt;
+    if (fabs(cook.ptr - cook.zone) <= half) cook.in += dt;
+    cook.left -= dt;
+    if (cook.left <= 0) cook_finish();
+}
+
+static void cook_move(int dir) {
+    cook.ptr += dir * cfg.ptr_step;
+    if (cook.ptr < 0) cook.ptr = 0;
+    if (cook.ptr > cfg.bar_w - 1) cook.ptr = cfg.bar_w - 1;
 }
 
 static void mountain_tick(double dt) {
     st.time += dt;
-    double grow = dt * boost() * (is_night() ? cfg.night_grow : 1);
+    double grow = dt * boost() * soil() * (is_night() ? cfg.night_grow : 1);
     for (int s = 0; s < holes(); s++) {
         Stalk *k = &stalks[s];
         if (k->need <= 0) k->need = frand(cfg.grow_min, cfg.grow_max);
-        if (k->ripe) { drop_cob(s); continue; }      // waits on the stalk while the shelf is full
+        if (k->ripe) { drop_cob(s); continue; }
         k->grown += grow;
         if (k->grown >= k->need) { k->ripe = 1; drop_cob(s); }
     }
@@ -573,56 +639,12 @@ static void mountain_tick(double dt) {
     if (!next_bat) next_bat = gclock + frand(cfg.bat_min, cfg.bat_max);
     if (gclock >= next_bat) { send_bat(); next_bat = gclock + frand(cfg.bat_min, cfg.bat_max); }
     bats_tick();
-    golems_tick(dt);
+    worker_tick(&me, -1, dt);
+    for (int i = 0; i < items[GOLEM].n; i++) worker_tick(&golems[i], i, dt);
+    cook_tick(dt);
     if (piano.music > 0 && !piano.on) piano.music -= dt * cfg.piano_decay;
     if (piano.music < 0) piano.music = 0;
     if (!st.won && st.clouds >= cfg.goal) { st.won = 1; say("%s clouds! the goal is reached. the mountain keeps going", num(cfg.goal)); msg_until = gclock + 10; }
-}
-
-// ---------------------------------------------------------------- cooking
-
-static const char *const STEPS[] = {
-    "stir", "stir again", "pinch of salt", "add butter", "taste it", "blow on it",
-    "lid on", "lid off", "one more stir", "pepper", "a drop of honey", "stir slowly",
-};
-#define NSTEPS ((int)(sizeof STEPS / sizeof *STEPS))
-
-static void cook_next(void) {
-    const char *w;
-    do w = STEPS[rand() % NSTEPS]; while (!strcmp(w, cook.text));
-    snprintf(cook.text, WLEN, "%s", w);
-    cook.step_until = gclock + cfg.step_secs;
-}
-
-static void cook_start(void) {
-    if (!st.carried) { say("nothing to cook: pick some cobs up first"); return; }
-    cook.on = 1;
-    cook.load = st.carried;
-    st.carried = 0;
-    cook.step = 0;
-    cook.steps = (int)cfg.cook_steps;
-    cook.good = 0;
-    cook.text[0] = '\0';
-    cook_next();
-}
-
-static void cook_finish(void) {
-    double q = cook.steps ? cook.good / (double)cook.steps : 1;
-    double r = cook.load * cfg.cob_value * (0.5 + 0.5 * q) * cauldron();
-    st.clouds += r; st.total += r; st.cooked += cook.load;
-    cook.on = 0;
-    cook.result = r;
-    cook.done_at = gclock;
-    say("%d cobs cooked, %d of %d steps right: +%s" CLOUD, cook.load, cook.good, cook.steps, num(r));
-}
-
-static void cook_tick(void) {
-    if (!cook.on) return;
-    if (gclock >= cook.step_until) {                // too slow: the step is missed
-        if (++cook.step >= cook.steps) cook_finish();
-        else cook_next();
-        blen = 0; buf[0] = '\0';
-    }
 }
 
 // ---------------------------------------------------------------- the piano
@@ -757,18 +779,20 @@ static void trip_tick(double dt) {
 }
 
 // ---------------------------------------------------------------- typing
+//
+// At home only commands are typed (":mine", ":temple", ":hole" ...). In the
+// temple you type prayers; on trips, the words of the place.
 
-enum { T_COB, T_STEP, T_CMD, T_TRIP, T_SWAMP };
-enum { C_COOK, C_MINE, C_FOREST, C_SWAMP, C_PIANO, C_ITEM };
+enum { T_CMD, T_TRIP, T_SWAMP, T_PRAY_PLAN, T_PRAY_BLESS };
+enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PIANO, C_ITEM };
 typedef int (*TargetFn)(const char *s, int kind, int idx, void *ctx);
 
-static const char *const CMDS[] = {":cook", ":mine", ":forest", ":swamp", ":piano"};
+static const char *const CMDS[] = {":temple", ":mine", ":forest", ":swamp", ":piano"};
 
-static int item_visible(int i) {
-    if (items[i].has_plan) return items[i].n < items[i].max;
-    if (i == PERCH && !st.owl) return 0;           // a perch makes sense once you have an owl
-    return (st.total > st.clouds ? st.total : st.clouds) >= items[i].plan * 0.5;
-}
+static int buildable(int i) { return items[i].has_plan && items[i].n < items[i].max; }
+static int plan_visible(int i) { return !items[i].has_plan && (i != PERCH || st.owl); }   // a perch once you have an owl
+static void plan_prayer(int i, char *out, size_t n) { snprintf(out, n, "pray for a %s", items[i].name); }
+static double bless_cost(int i) { return ceil(bless[i].cost * pow(bless[i].growth, bless[i].n)); }
 
 static int each_target(TargetFn f, void *ctx) {
     if (trip.place && !trip.finished) {
@@ -777,19 +801,19 @@ static int each_target(TargetFn f, void *ctx) {
             if (trip.things[i].on && f(trip.things[i].word, T_TRIP, i, ctx)) return 1;
         return 0;
     }
-    if (cook.on) return f(cook.text, T_STEP, 0, ctx);
-    if (st.carried < capacity())
-        for (int s = 0; s < nstacks(); s++)
-            for (int i = 0; i < stacks[s].n; i++)
-                if (landed(&stacks[s].c[i]) && f(stacks[s].c[i].word, T_COB, stacks[s].c[i].id, ctx)) return 1;
+    if (trip.place) return 0;
+    char s[64];
+    if (in_temple) {
+        for (int i = 0; i < NITEMS; i++)
+            if (plan_visible(i)) { plan_prayer(i, s, sizeof s); if (f(s, T_PRAY_PLAN, i, ctx)) return 1; }
+        for (int i = 0; i < NBLESS; i++)
+            if (bless[i].n < bless[i].max && f(bless[i].prayer, T_PRAY_BLESS, i, ctx)) return 1;
+        return 0;
+    }
     for (int i = 0; i < 4; i++) if (f(CMDS[i], T_CMD, i, ctx)) return 1;
     if (items[PIANO].n && f(CMDS[4], T_CMD, C_PIANO, ctx)) return 1;
-    char name[32];
     for (int i = 0; i < NITEMS; i++)
-        if (item_visible(i)) {
-            snprintf(name, sizeof name, ":%s", items[i].name);
-            if (f(name, T_CMD, C_ITEM + i, ctx)) return 1;
-        }
+        if (buildable(i)) { snprintf(s, sizeof s, ":%s", items[i].name); if (f(s, T_CMD, C_ITEM + i, ctx)) return 1; }
     return 0;
 }
 
@@ -818,22 +842,29 @@ static double cost(int i, int res) {             // res: 0 ore, 1 wood, 2 reed
 
 static void build(int i) {
     Item *it = &items[i];
-    if (!it->has_plan) {
-        if (st.clouds < it->plan) { say("the plan for a %s costs %s" CLOUD ", you have %s", it->name, num(it->plan), num(st.clouds)); return; }
-        st.clouds -= it->plan;
-        it->has_plan = 1;
-        say("a plan for a %s! now build it: :%s again", it->name, it->name);
-        return;
-    }
     double o = cost(i, 0), w = cost(i, 1), r = cost(i, 2);
-    if (st.ore < o || st.wood < w || st.reed < r) {
-        say("a %s needs %s ore, %s wood, %s reed", it->name, num(o), num(w), num(r));
-        return;
-    }
+    if (st.ore < o || st.wood < w || st.reed < r) { say("a %s needs %s ore, %s wood, %s reed", it->name, num(o), num(w), num(r)); return; }
     st.ore -= o; st.wood -= w; st.reed -= r;
     it->n++;
     say("built: %s (%d). %s", it->name, it->n, it->what);
     if (i == HOLE) stalks[holes() - 1].need = frand(cfg.grow_min, cfg.grow_max);
+}
+
+static void pray_plan(int i) {
+    if (st.clouds < items[i].plan) { say("the plan for a %s costs %s" CLOUD ", you have %s", items[i].name, num(items[i].plan), num(st.clouds)); return; }
+    st.clouds -= items[i].plan;
+    items[i].has_plan = 1;
+    say("the plan for a %s is yours. build it at home: :%s", items[i].name, items[i].name);
+}
+
+static void pray_bless(int i) {
+    double c = bless_cost(i);
+    if (st.clouds < c) { say("this blessing costs %s" CLOUD ", you have %s", num(c), num(st.clouds)); return; }
+    st.clouds -= c;
+    bless[i].n++;
+    char what[80];
+    snprintf(what, sizeof what, bless[i].what, bless[i].step * bless[i].n * (bless[i].step < 1 ? 100 : 1));
+    say("blessed: %s", what);
 }
 
 static void clear_buf(void) { blen = 0; buf[0] = '\0'; }
@@ -849,21 +880,9 @@ static void complete(void) {
     Hit h = {buf, -1, -1};
     if (!each_target(exact_fn, &h)) return;
     switch (h.kind) {
-    case T_COB:
-    {
-        int s = 0, i = 0;
-        st.carried++; st.cobs++;
-        if (find_cob(h.idx, &s, &i)) take_cob(s, i);
-    }
-        if (st.carried >= capacity()) say("the basket is full: :cook");
-        break;
-    case T_STEP:
-        cook.good++;
-        if (++cook.step >= cook.steps) cook_finish(); else cook_next();
-        break;
     case T_TRIP: {
         Thing *t = &trip.things[h.idx];
-        if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! build it a perch in the mountain"); }
+        if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! pray for a perch in the temple"); }
         else loot();
         t->on = 0;
         break;
@@ -873,8 +892,10 @@ static void complete(void) {
         trip.sw_on = 0;
         trip.sw_next = gclock + 0.6;
         break;
+    case T_PRAY_PLAN: pray_plan(h.idx); break;
+    case T_PRAY_BLESS: pray_bless(h.idx); break;
     case T_CMD:
-        if (h.idx == C_COOK) cook_start();
+        if (h.idx == C_TEMPLE) in_temple = 1;
         else if (h.idx == C_MINE) trip_start(PLACE_MINE);
         else if (h.idx == C_FOREST) trip_start(PLACE_FOREST);
         else if (h.idx == C_SWAMP) trip_start(PLACE_SWAMP);
@@ -886,28 +907,34 @@ static void complete(void) {
 }
 
 static void key(int ch) {
-    if (piano.on) {                                  // the piano takes every key
+    if (piano.on) {
         if (ch == 27) { piano.on = 0; say("you played %d notes: music for %.0fs", piano.hits, piano.music); piano.hits = piano.misses = 0; }
         else if (ch >= 'a' && ch <= 'z') piano_key(ch);
         return;
     }
     if (trip.place && trip.finished) return;
+    // the cauldron: l / r (or arrows) move the pointer, when you are not typing a command
+    if (cook.on && at_home() && blen == 0) {
+        if (ch == 'l' || ch == 'L' || ch == KEY_LEFT) { cook_move(-1); return; }
+        if (ch == 'r' || ch == 'R' || ch == KEY_RIGHT) { cook_move(1); return; }
+    }
     if (ch == 27) {
         clear_buf();
-        if (trip.place) trip_end();                  // esc on a trip: go home now
+        if (trip.place) trip_end();
+        else if (in_temple) in_temple = 0;
         return;
     }
     if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) { if (blen) buf[--blen] = '\0'; return; }
     if (ch == 23 || ch == 21) { clear_buf(); return; }
     if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) { if (blen) complete(); return; }
-    if (ch < 32 || ch > 126 || blen >= WLEN) return;
+    if (ch < 32 || ch > 126 || blen >= WLEN + 6) return;
     ch = tolower(ch);
     if (ch == ' ' && blen == 0) return;
     buf[blen] = (char)ch;
     buf[blen + 1] = '\0';
     if (!any_prefix(buf)) { buf[blen] = '\0'; st.typos++; typo_until = gclock + 0.2; return; }
     blen++;
-    if (!each_target(longer_fn, buf)) complete();   // done unless it can still grow ("pea" -> "peach"; Enter takes it)
+    if (!each_target(longer_fn, buf)) complete();
 }
 
 // ---------------------------------------------------------------- drawing
@@ -1004,8 +1031,10 @@ static void draw_mountain(void) {
         }
     }
     // the cauldron
-    if (cook.on) put(g - 6, CAULDRON_X + 1, ((int)(gclock * 4) & 1) ? " ) ( ) ( " : "( ) ( ) ", DIM);
-    for (int r = 0; r < 5; r++) sprite(g - 5 + r, CAULDRON_X, CAULDRON_ART[r], COLOR_PAIR(r == 1 && cook.on ? C_DANGER : C_ROCK) | A_BOLD);
+    int busy = cook.on || me.state == W_WAIT;
+    for (int i = 0; i < items[GOLEM].n; i++) busy |= golems[i].state == W_COOK;
+    if (busy) put(g - 6, CAULDRON_X + 1, ((int)(gclock * 4) & 1) ? " ) ( ) ( " : "( ) ( ) ", DIM);
+    for (int r = 0; r < 5; r++) sprite(g - 5 + r, CAULDRON_X, CAULDRON_ART[r], COLOR_PAIR(r == 1 && busy ? C_DANGER : C_ROCK) | A_BOLD);
     // the owl on its perch: awake at night, asleep in the day
     if (items[PERCH].n) {
         int x = owl_x();
@@ -1016,47 +1045,56 @@ static void draw_mountain(void) {
             if (!night) put(3 + ((int)gclock % 2), x + 5, "z", DIM);
         }
     }
-    // the shelf and the stacks of cobs on it
+    // the shelf and the stacks of cobs
     hline_u(sh, SHELF_X - 1, nstacks() * STACK_W + 1, "▀", COLOR_PAIR(C_ROCK) | A_BOLD);
     for (int s = 0; s < nstacks(); s++)
         for (int i = 0; i < stacks[s].n; i++) {
             Cob *c = &stacks[s].c[i];
-            int len = (int)strlen(c->word), x = stack_cx(s) - len / 2, y = sh - 1 - (int)lround(c->h);
+            int x = stack_cx(s) - 2, y = sh - 1 - (int)lround(c->h);
             double k = (gclock - c->flew_at) / cfg.fly_secs;
             if (k < 1) {                               // flying from its stalk
                 double x0 = stalk_x(c->from), y0 = g - 4;
-                int fx = (int)lround(x0 + (x - x0) * k), fy = (int)lround(y0 + (y - y0) * k - 4 * sin(k * 3.14159));
-                put(fy, fx, "@", COLOR_PAIR(C_CORN) | A_BOLD);
+                put((int)lround(y0 + (y - y0) * k - 4 * sin(k * 3.14159)), (int)lround(x0 + (x - x0) * k), "@", COLOR_PAIR(C_CORN) | A_BOLD);
                 continue;
             }
-            int hunted = 0, by = -1;
+            int hunted = 0;
             for (int b = 0; b < MAXBATS; b++) if (bats[b].on && !bats[b].leaving && bats[b].cob == c->id) hunted = 1;
-            for (int m = 0; m < items[GOLEM].n; m++) if (golems[m].state == G_TYPE && golems[m].target == c->id) by = (int)golems[m].typed;
-            put(y, x - 1, "@", COLOR_PAIR(C_CORN) | A_BOLD);
-            word_at(y, x, c->word, hunted ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_CORN));
-            if (by >= 0) { char part[WLEN]; snprintf(part, sizeof part, "%.*s", by, c->word); put(y, x, part, COLOR_PAIR(C_GOLEM) | A_BOLD); }
+            put(y, x, "(@@@)", hunted ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD);
         }
-    // the floor; golems walk under the shelf
+    // the floor; you and the golems walk under the shelf
     hline_u(g, 0, W, "▀", COLOR_PAIR(C_ROCK));
     for (int i = 0; i < items[GOLEM].n; i++) {
-        Golem *gm = &golems[i];
-        int x = (int)lround(gm->x ? gm->x : golem_home(i));
-        putu(g - 1, x, gm->state == G_COOK ? "◖-‿-◗" : gm->state == G_TYPE ? "◖•ᴗ•◗" : "◖•‿•◗", COLOR_PAIR(C_GOLEM) | A_BOLD);
+        Worker *gm = &golems[i];
+        int x = (int)lround(gm->x ? gm->x : home_x(i));
+        putu(g - 1, x, gm->state == W_COOK ? "◖-‿-◗" : "◖•‿•◗", COLOR_PAIR(C_GOLEM) | A_BOLD);
         if (gm->load) { char s[8]; snprintf(s, sizeof s, "@%d", gm->load); put(g - 2, x + 1, s, COLOR_PAIR(C_CORN) | A_BOLD); }
+    }
+    {
+        int x = (int)lround(me.x ? me.x : home_x(-1));
+        sprite(g - 3, x + 1, "o", COLOR_PAIR(C_TYPED) | A_BOLD);
+        sprite(g - 2, x, "/|\\", COLOR_PAIR(C_TYPED) | A_BOLD);
+        sprite(g - 1, x, "/ \\", COLOR_PAIR(C_TYPED) | A_BOLD);
+        if (me.load) { char s[8]; snprintf(s, sizeof s, "@%d", me.load); put(g - 3, x + 3, s, COLOR_PAIR(C_CORN) | A_BOLD); }
     }
     // bats
     for (int b = 0; b < MAXBATS; b++)
         if (bats[b].on) sprite((int)lround(bats[b].y), (int)lround(bats[b].x), ((int)(gclock * 8) & 1) ? "^v^" : "/v\\", COLOR_PAIR(C_BAT) | A_BOLD);
-    // cooking
+    // cooking: the bar
     if (cook.on) {
-        char s[80];
-        int x = 2, y = 5;
-        snprintf(s, sizeof s, "cooking %d cobs, step %d of %d:", cook.load, cook.step + 1, cook.steps);
-        put(y, x, s, DIM);
-        word_at(y + 1, x + 2, cook.text, A_BOLD | COLOR_PAIR(C_CORN));
-        double left = (cook.step_until - gclock) / cfg.step_secs;
-        int bw = 20;
-        for (int i = 0; i < bw; i++) putu(y + 2, x + 2 + i, i < left * bw ? "━" : "─", i < left * bw ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+        char s[100];
+        int x = 2, y = 5, bw = (int)cfg.bar_w;
+        double half = zone_w() / 2;
+        snprintf(s, sizeof s, "cooking %d cobs: keep ▲ in the red zone with l / r   %.0fs", cook.load, cook.left > 0 ? cook.left : 0);
+        putu(y, x, s, A_BOLD);
+        for (int i = 0; i < bw; i++) {
+            int in = fabs(i + 0.5 - cook.zone) <= half;
+            putu(y + 2, x + i, in ? "█" : "─", in ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+        }
+        int pin = fabs(cook.ptr - cook.zone) <= half;
+        putu(y + 3, x + (int)lround(cook.ptr), "▲", pin ? COLOR_PAIR(C_TYPED) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD);
+        double q = cook.total > 0 ? cook.in / cook.total : 0;
+        snprintf(s, sizeof s, "in the zone %.0f%%", q * 100);
+        put(y + 4, x, s, DIM);
     } else if (gclock - cook.done_at < 1.5 && cook.result > 0) {
         char s[32];
         snprintf(s, sizeof s, "+%s" CLOUD, num(cook.result));
@@ -1064,34 +1102,67 @@ static void draw_mountain(void) {
     }
 }
 
-// plans and things to build, then places and commands
+// things to build (you have their plans), then places to go
 static void shop_lines(void) {
     int g = ground(), x = 1;
-    char s[80];
     for (int i = 0; i < NITEMS; i++) {
-        if (!item_visible(i)) continue;
+        if (!buildable(i)) continue;
+        char s[32], tail[60] = "";
         snprintf(s, sizeof s, ":%s", items[i].name);
-        int len;
-        char tail[60];
-        if (!items[i].has_plan) snprintf(tail, sizeof tail, " plan %s" CLOUD, num(items[i].plan));
-        else {
-            tail[0] = '\0';
-            const char *names[3] = {"ore", "wood", "reed"};
-            for (int r = 0; r < 3; r++)
-                if (cost(i, r) > 0) { char p[20]; snprintf(p, sizeof p, " %s %s", num(cost(i, r)), names[r]); strncat(tail, p, sizeof tail - strlen(tail) - 1); }
-        }
-        len = (int)strlen(s) + (int)strlen(tail) + 3;
+        const char *names[3] = {"ore", "wood", "reed"};
+        for (int r = 0; r < 3; r++)
+            if (cost(i, r) > 0) { char p[20]; snprintf(p, sizeof p, " %s %s", num(cost(i, r)), names[r]); strncat(tail, p, sizeof tail - strlen(tail) - 1); }
+        int len = (int)strlen(s) + (int)strlen(tail) + 3;
         if (x + len > W) break;
-        int can = items[i].has_plan ? st.ore >= cost(i, 0) && st.wood >= cost(i, 1) && st.reed >= cost(i, 2) : st.clouds >= items[i].plan;
+        int can = st.ore >= cost(i, 0) && st.wood >= cost(i, 1) && st.reed >= cost(i, 2);
         word_at(g + 1, x, s, can ? A_BOLD : DIM);
-        putu(g + 1, x + (int)strlen(s), tail, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
+        put(g + 1, x + (int)strlen(s), tail, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
         x += len;
     }
     x = 1;
     for (int i = 0; i < 5; i++) {
         if (i == 4 && !items[PIANO].n) break;
-        word_at(g + 2, x, CMDS[i], i == 0 && st.carried ? A_BOLD | COLOR_PAIR(C_CORN) : DIM);
+        word_at(g + 2, x, CMDS[i], i == 0 ? COLOR_PAIR(C_OWL) | A_BOLD : DIM);
         x += (int)strlen(CMDS[i]) + 3;
+    }
+}
+
+// the temple: prayers for plans and blessings, typed in full
+static void draw_temple(void) {
+    int y = 3;
+    put(y, 4, "the temple. type a prayer to make it come true.  esc: go home", DIM);
+    static const char *const ART[] = {"      /\\      ", "     /  \\     ", "    /____\\    ", "    |    |    ", "    | [] |    "};
+    for (int r = 0; r < 5; r++) put(y + r, W - 20, ART[r], COLOR_PAIR(C_OWL) | A_BOLD);
+    y += 2;
+    put(y++, 4, "plans (built at home from ore, wood and reed):", A_BOLD);
+    char s[160], p[64];
+    for (int i = 0; i < NITEMS; i++) {
+        if (items[i].has_plan) continue;
+        if (!plan_visible(i)) continue;
+        plan_prayer(i, p, sizeof p);
+        int can = st.clouds >= items[i].plan;
+        word_at(y, 6, p, can ? A_BOLD : DIM);
+        snprintf(s, sizeof s, "%s" CLOUD, num(items[i].plan));
+        putu(y, 30, s, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
+        put(y++, 40, items[i].what, DIM);
+    }
+    y++;
+    put(y++, 4, "blessings (at once):", A_BOLD);
+    for (int i = 0; i < NBLESS; i++) {
+        char what[80];
+        if (bless[i].n >= bless[i].max) {
+            snprintf(what, sizeof what, bless[i].what, bless[i].step * bless[i].n * (bless[i].step < 1 ? 100 : 1));
+            snprintf(s, sizeof s, "%s: %s (all of it)", bless[i].prayer + 9, what);
+            put(y++, 6, s, DIM);
+            continue;
+        }
+        int can = st.clouds >= bless_cost(i);
+        word_at(y, 6, bless[i].prayer, can ? A_BOLD : DIM);
+        snprintf(s, sizeof s, "%s" CLOUD, num(bless_cost(i)));
+        putu(y, 30, s, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
+        snprintf(what, sizeof what, bless[i].what, bless[i].step * (bless[i].n + 1) * (bless[i].step < 1 ? 100 : 1));
+        snprintf(s, sizeof s, "%s  (%d/%d)", what, bless[i].n, bless[i].max);
+        put(y++, 40, s, DIM);
     }
 }
 
@@ -1164,14 +1235,14 @@ static void draw(void) {
     getmaxyx(stdscr, H, W);
     if (W < 90 || H < 24) { put(0, 0, "cloudfarm needs a terminal of at least 90x24", A_BOLD); refresh(); return; }
     top_line();
-    const char *hint = "type a word on a cob to pick it up  ·  :cook to cook  ·  ctrl+c saves and quits";
+    const char *hint = "the mountain works by itself  ·  :temple for plans  ·  ctrl+c saves and quits";
     if (piano.on) { draw_piano(); hint = "the piano"; }
     else if (trip.place) { draw_trip(); hint = "type the words  ·  esc: go home"; }
+    else if (in_temple) { draw_temple(); hint = "type a prayer  ·  esc: go home"; }
     else {
         draw_mountain();
         shop_lines();
-        if (cook.on) hint = "type the step before the bar runs out";
-        else if (st.cobs > 20) hint = "esc clears  ·  ctrl+c saves and quits";
+        if (cook.on) hint = "l / r (or the arrows): keep the pointer in the red zone";
     }
     input_line(hint);
     refresh();
@@ -1198,6 +1269,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     load();
+    me.load = st.carried;
+    if (me.load) me.state = W_BACK;               // back to the cauldron with what you carried
 
     struct sigaction sa = {0};
     sa.sa_handler = on_signal;
@@ -1241,7 +1314,6 @@ int main(int argc, char **argv) {
         dt *= cfg.speed;
         gclock += dt;
         mountain_tick(dt);              // the mountain works while you are away, too
-        cook_tick();
         piano_tick(dt);
         trip_tick(dt);
         if (blen && !any_prefix(buf)) clear_buf();
@@ -1249,7 +1321,6 @@ int main(int argc, char **argv) {
         if (gclock - last_save > cfg.autosave_secs) { save(); last_save = gclock; }
     }
     endwin();
-    if (cook.on) st.carried += cook.load;          // what was in the cauldron goes back to the basket
     save();
     printf("saved: %s " CLOUD ", ore %s, wood %s, reed %s\n", num(st.clouds), num(st.ore), num(st.wood), num(st.reed));
     return 0;
