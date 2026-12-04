@@ -1,5 +1,5 @@
 {
-  description = "cloudfarm: an idle typing game in the terminal";
+  description = "cloudfarm: a typing game about a mountain that makes clouds (C + raylib)";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }:
     let
@@ -8,7 +8,8 @@
     in {
       # nix develop (or direnv with `use flake`), then: make && ./cloudfarm
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ pkgs.ncurses pkgs.python3 pkgs.python3Packages.pyte ];
+        packages = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.raylib ];
       };
     };
 }

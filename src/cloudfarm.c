@@ -7,8 +7,8 @@
 // arrows), and the corn turns into clouds (☁). Bats steal cobs from the
 // shelf; an owl on a perch scares them off at night.
 //
-// In the temple (":temple") you pray for plans and blessings: type the
-// prayer, pay in clouds. Things from plans are built at home from ore,
+// In the temple ("temple") you pray for plans and blessings: type its
+// name, pay in clouds. Things from plans are built at home from ore,
 // wood and reed, and those come from trips, where you type: the mine
 // (speed), the forest (reaction, and maybe an owl), the swamp (memory).
 //
@@ -19,7 +19,6 @@
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
-#include <ncurses.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -29,9 +28,35 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "raylib.h"
 #include "words.h"
 
 #define CLOUD "\xe2\x98\x81"   // ☁
+
+// ---------------------------------------------------------------- the screen
+//
+// The game draws into a grid of character cells, like a terminal, and raylib
+// paints the grid in a window: each cell is a glyph of a monospace font on
+// a coloured background; block characters (█ ▀ ░ ▓) are painted as
+// rectangles so they join up with no gaps.
+
+typedef unsigned attr_t;
+#define COLOR_PAIR(n) ((attr_t)(n) & 0xffu)
+#define A_BOLD      0x100u
+#define A_DIM       0x200u
+#define A_REVERSE   0x400u
+#define A_UNDERLINE 0x800u
+#define MAXCOLS 400
+#define MAXROWS 160
+typedef struct { int ch; attr_t a; } Cell;
+static Cell grid[MAXROWS][MAXCOLS];
+static int cursor_x = -1, cursor_y = -1;
+static struct { Color fg, bg; int has_bg; } pal[64];
+static Font font, font_bold;
+static float cell_w, cell_h;
+static int font_px = 20;
+static const Color SCREEN_BG = {16, 18, 20, 255}, TEXT_FG = {214, 214, 206, 255};
+static void set_pair(int n, Color fg, Color bg, int has_bg) { pal[n].fg = fg; pal[n].bg = bg; pal[n].has_bg = has_bg; }
 
 // ---------------------------------------------------------------- config
 
@@ -43,7 +68,7 @@ static struct {
     double basket, basket_add;      // cobs you carry; + per basket
     double walk_speed, pick_secs;   // columns a second; seconds to take a cob
     double cob_value;               // clouds a cob gives, cooked perfectly
-    double cook_secs, bar_w, zone_w, zone_speed, ptr_step;
+    double cook_secs, bar_w, zone_w, zone_speed, ptr_speed;
     double cauldron_mult;
     double bat_min, bat_max, bat_fly, owl_scare;
     // golems
@@ -62,7 +87,7 @@ static struct {
     .day_secs = 300, .night_secs = 300, .night_grow = 0.5,
     .stacks = 2, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6,
     .basket = 5, .basket_add = 3, .walk_speed = 16, .pick_secs = 0.5,
-    .cob_value = 5, .cook_secs = 10, .bar_w = 40, .zone_w = 9, .zone_speed = 9, .ptr_step = 2,
+    .cob_value = 5, .cook_secs = 10, .bar_w = 40, .zone_w = 9, .zone_speed = 9, .ptr_speed = 22,
     .cauldron_mult = 1.5, .bat_min = 12, .bat_max = 22, .bat_fly = 3.5, .owl_scare = 0.8,
     .golem_batch = 5, .golem_cook = 6, .golem_quality = 0.6,
     .piano_boost = 1, .piano_decay = 1, .piano_hit = 3, .note_speed = 20, .note_every = 0.7, .note_lead = 3,
@@ -102,9 +127,9 @@ typedef struct {
     int max, n;
 } Blessing;
 static Blessing bless[NBLESS] = {
-    [FEET]  = {"feet",  "pray for swift feet",   "you walk %.0f%% faster",              40, 2, 0.25, 5, 0},
-    [HANDS] = {"hands", "pray for steady hands", "the red zone in the cauldron is %.0f wider", 50, 2, 2, 4, 0},
-    [SOIL]  = {"soil",  "pray for rich soil",    "corn grows %.0f%% faster",            60, 2, 0.2, 5, 0},
+    [FEET]  = {"feet",  "feet",   "you walk %.0f%% faster",              40, 2, 0.25, 5, 0},
+    [HANDS] = {"hands", "hands", "the red zone in the cauldron is %.0f wider", 50, 2, 2, 4, 0},
+    [SOIL]  = {"soil",  "soil",  "corn grows %.0f%% faster",            60, 2, 0.2, 5, 0},
 };
 
 static void cfg_set(const char *key, double v) {
@@ -112,7 +137,7 @@ static void cfg_set(const char *key, double v) {
 #define K(x) {#x, &cfg.x}
         K(grow_min), K(grow_max), K(day_secs), K(night_secs), K(night_grow), K(stacks), K(stack_max),
         K(fall_speed), K(fly_secs), K(basket), K(basket_add), K(walk_speed), K(pick_secs), K(cob_value),
-        K(cook_secs), K(bar_w), K(zone_w), K(zone_speed), K(ptr_step), K(cauldron_mult), K(bat_min),
+        K(cook_secs), K(bar_w), K(zone_w), K(zone_speed), K(ptr_speed), K(cauldron_mult), K(bat_min),
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
@@ -624,8 +649,8 @@ static void cook_tick(double dt) {
     if (cook.left <= 0) cook_finish();
 }
 
-static void cook_move(int dir) {
-    cook.ptr += dir * cfg.ptr_step;
+static void cook_move(double d) {          // d columns; l / r held down
+    cook.ptr += d;
     if (cook.ptr < 0) cook.ptr = 0;
     if (cook.ptr > cfg.bar_w - 1) cook.ptr = cfg.bar_w - 1;
 }
@@ -811,18 +836,18 @@ static void trip_tick(double dt) {
 
 // ---------------------------------------------------------------- typing
 //
-// At home only commands are typed (":mine", ":temple", ":hole" ...). In the
-// temple you type prayers; on trips, the words of the place.
+// At home only commands are typed ("mine", "temple", "hole" ...). In the
+// temple, the names of plans and blessings; on trips, the words of the place.
 
 enum { T_CMD, T_TRIP, T_SWAMP, T_PRAY_PLAN, T_PRAY_BLESS };
 enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PIANO, C_ITEM };
 typedef int (*TargetFn)(const char *s, int kind, int idx, void *ctx);
 
-static const char *const CMDS[] = {":temple", ":mine", ":forest", ":swamp", ":piano"};
+static const char *const CMDS[] = {"temple", "mine", "forest", "swamp", "piano"};
 
 static int buildable(int i) { return items[i].has_plan && items[i].n < items[i].max; }
 static int plan_visible(int i) { return !items[i].has_plan && (i != PERCH || st.owl); }   // a perch once you have an owl
-static void plan_prayer(int i, char *out, size_t n) { snprintf(out, n, "pray for a %s", items[i].name); }
+static void plan_prayer(int i, char *out, size_t n) { snprintf(out, n, "%s", items[i].name); }
 static double bless_cost(int i) { return ceil(bless[i].cost * pow(bless[i].growth, bless[i].n)); }
 
 static int each_target(TargetFn f, void *ctx) {
@@ -844,7 +869,7 @@ static int each_target(TargetFn f, void *ctx) {
     for (int i = 0; i < 4; i++) if (f(CMDS[i], T_CMD, i, ctx)) return 1;
     if (items[PIANO].n && f(CMDS[4], T_CMD, C_PIANO, ctx)) return 1;
     for (int i = 0; i < NITEMS; i++)
-        if (buildable(i)) { snprintf(s, sizeof s, ":%s", items[i].name); if (f(s, T_CMD, C_ITEM + i, ctx)) return 1; }
+        if (buildable(i) && f(items[i].name, T_CMD, C_ITEM + i, ctx)) return 1;
     return 0;
 }
 
@@ -885,7 +910,7 @@ static void pray_plan(int i) {
     if (st.clouds < items[i].plan) { say("the plan for a %s costs %s" CLOUD ", you have %s", items[i].name, num(items[i].plan), num(st.clouds)); return; }
     st.clouds -= items[i].plan;
     items[i].has_plan = 1;
-    say("the plan for a %s is yours. build it at home: :%s", items[i].name, items[i].name);
+    say("the plan for a %s is yours. build it at home: %s", items[i].name, items[i].name);
 }
 
 static void pray_bless(int i) {
@@ -913,7 +938,7 @@ static void complete(void) {
     switch (h.kind) {
     case T_TRIP: {
         Thing *t = &trip.things[h.idx];
-        if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! pray for a perch in the temple"); }
+        if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! get a perch for it in the temple"); }
         else loot();
         t->on = 0;
         break;
@@ -944,20 +969,17 @@ static void key(int ch) {
         return;
     }
     if (trip.place && trip.finished) return;
-    // the cauldron: l / r (or arrows) move the pointer, when you are not typing a command
-    if (cook.on && at_home() && blen == 0) {
-        if (ch == 'l' || ch == 'L' || ch == KEY_LEFT) { cook_move(-1); return; }
-        if (ch == 'r' || ch == 'R' || ch == KEY_RIGHT) { cook_move(1); return; }
-    }
+    // the cauldron: l / r are held down (see the main loop), not typed
+    if (cook.on && at_home() && blen == 0 && (ch == 'l' || ch == 'L' || ch == 'r' || ch == 'R')) return;
     if (ch == 27) {
         clear_buf();
         if (trip.place) trip_end();
         else if (in_temple) in_temple = 0;
         return;
     }
-    if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) { if (blen) buf[--blen] = '\0'; return; }
+    if (ch == 127 || ch == 8) { if (blen) buf[--blen] = '\0'; return; }
     if (ch == 23 || ch == 21) { clear_buf(); return; }
-    if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) { if (blen) complete(); return; }
+    if (ch == '\n' || ch == '\r') { if (blen) complete(); return; }
     if (ch < 32 || ch > 126 || blen >= WLEN + 6) return;
     ch = tolower(ch);
     if (ch == ' ' && blen == 0) return;
@@ -974,17 +996,20 @@ enum { C_CLOUD = 1, C_CORN, C_SUN, C_TYPED, C_GOLEM, C_BAT, C_DANGER, C_DIM, C_T
        B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK };
 #define DIM (COLOR_PAIR(C_DIM) | A_DIM)
 
-static void put(int y, int x, const char *s, attr_t a) {
-    if (y < 0 || y >= H) return;
-    attron(a);
-    for (; *s; s++, x++) if (x >= 0 && x < W) mvaddch(y, x, (unsigned char)*s);
-    attroff(a);
+static void cell(int y, int x, int ch, attr_t a) {
+    if (y < 0 || y >= H || x < 0 || x >= W || y >= MAXROWS || x >= MAXCOLS) return;
+    grid[y][x].ch = ch;
+    grid[y][x].a = a;
 }
-static void putu(int y, int x, const char *s, attr_t a) {
-    if (y < 0 || y >= H || x < 0 || x >= W) return;
-    attron(a);
-    mvaddstr(y, x, s);
-    attroff(a);
+static void put(int y, int x, const char *s, attr_t a) {      // ASCII
+    for (; *s; s++, x++) cell(y, x, (unsigned char)*s, a);
+}
+static void putu(int y, int x, const char *s, attr_t a) {     // UTF-8
+    while (*s) {
+        int n = 0, cp = GetCodepointNext(s, &n);
+        cell(y, x++, cp, a);
+        s += n > 0 ? n : 1;
+    }
 }
 static void hline_u(int y, int x, int n, const char *ch, attr_t a) { for (int i = 0; i < n; i++) putu(y, x + i, ch, a); }
 
@@ -992,11 +1017,8 @@ static void hline_u(int y, int x, int n, const char *ch, attr_t a) { for (int i 
 // label in its top row.
 static void fill_box(int y, int x, int w, int h, int pair, const char *label) {
     attr_t a = COLOR_PAIR(pair);
-    attron(a);
     for (int r = 0; r < h; r++)
-        for (int c = 0; c < w; c++)
-            if (y + r >= 0 && y + r < H && x + c >= 0 && x + c < W) mvaddch(y + r, x + c, ' ');
-    attroff(a);
+        for (int c = 0; c < w; c++) cell(y + r, x + c, ' ', a);
     if (label) {
         int lx = x + (w - (int)strlen(label)) / 2;
         put(y, lx < x ? x : lx, label, a | A_BOLD);
@@ -1040,7 +1062,7 @@ static void input_line(const char *hint) {
     int hx = W - (int)strlen(hint) - 1;
     if (hx < 3 + blen + 3) hx = 3 + blen + 3;
     putu(iy, hx, hint, DIM);
-    move(iy, 3 + blen);
+    cursor_y = iy; cursor_x = 3 + blen;
 }
 
 static void draw_mountain(void) {
@@ -1134,7 +1156,7 @@ static void shop_lines(void) {
     for (int i = 0; i < NITEMS; i++) {
         if (!buildable(i)) continue;
         char s[32], tail[60] = "";
-        snprintf(s, sizeof s, ":%s", items[i].name);
+        snprintf(s, sizeof s, "%s", items[i].name);
         const char *names[3] = {"ore", "wood", "reed"};
         for (int r = 0; r < 3; r++)
             if (cost(i, r) > 0) { char p[20]; snprintf(p, sizeof p, " %s %s", num(cost(i, r)), names[r]); strncat(tail, p, sizeof tail - strlen(tail) - 1); }
@@ -1153,10 +1175,10 @@ static void shop_lines(void) {
     }
 }
 
-// the temple: prayers for plans and blessings, typed in full
+// the temple: type the name of a plan or a blessing
 static void draw_temple(void) {
     int y = 3;
-    put(y, 4, "the temple. type a prayer to make it come true.  esc: go home", DIM);
+    put(y, 4, "the temple. type a name to pray for it.  esc: go home", DIM);
     static const char *const ART[] = {"      /\\      ", "     /  \\     ", "    /____\\    ", "    |    |    ", "    | [] |    "};
     for (int r = 0; r < 5; r++) put(y + r, W - 20, ART[r], COLOR_PAIR(C_OWL) | A_BOLD);
     y += 2;
@@ -1169,8 +1191,8 @@ static void draw_temple(void) {
         int can = st.clouds >= items[i].plan;
         word_at(y, 6, p, can ? A_BOLD : DIM);
         snprintf(s, sizeof s, "%s" CLOUD, num(items[i].plan));
-        putu(y, 30, s, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
-        put(y++, 40, items[i].what, DIM);
+        putu(y, 18, s, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
+        put(y++, 28, items[i].what, DIM);
     }
     y++;
     put(y++, 4, "blessings (at once):", A_BOLD);
@@ -1178,17 +1200,17 @@ static void draw_temple(void) {
         char what[80];
         if (bless[i].n >= bless[i].max) {
             snprintf(what, sizeof what, bless[i].what, bless[i].step * bless[i].n * (bless[i].step < 1 ? 100 : 1));
-            snprintf(s, sizeof s, "%s: %s (all of it)", bless[i].prayer + 9, what);
+            snprintf(s, sizeof s, "%s: %s (all of it)", bless[i].prayer, what);
             put(y++, 6, s, DIM);
             continue;
         }
         int can = st.clouds >= bless_cost(i);
         word_at(y, 6, bless[i].prayer, can ? A_BOLD : DIM);
         snprintf(s, sizeof s, "%s" CLOUD, num(bless_cost(i)));
-        putu(y, 30, s, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
+        putu(y, 18, s, can ? COLOR_PAIR(C_CLOUD) | A_BOLD : DIM);
         snprintf(what, sizeof what, bless[i].what, bless[i].step * (bless[i].n + 1) * (bless[i].step < 1 ? 100 : 1));
         snprintf(s, sizeof s, "%s  (%d/%d)", what, bless[i].n, bless[i].max);
-        put(y++, 40, s, DIM);
+        put(y++, 28, s, DIM);
     }
 }
 
@@ -1252,24 +1274,147 @@ static void draw_trip(void) {
 }
 
 static void draw(void) {
-    erase();
-    getmaxyx(stdscr, H, W);
-    if (W < 90 || H < 24) { put(0, 0, "cloudfarm needs a terminal of at least 90x24", A_BOLD); refresh(); return; }
+    memset(grid, 0, sizeof grid);
+    cursor_x = cursor_y = -1;
+    if (W < 90 || H < 24) { put(0, 0, "make the window bigger, please", A_BOLD); return; }
     top_line();
-    const char *hint = "the mountain works by itself  ·  :temple for plans  ·  ctrl+c saves and quits";
+    const char *hint = "the mountain works by itself  ·  temple for plans  ·  closing the window saves";
     if (piano.on) { draw_piano(); hint = "the piano"; }
     else if (trip.place) { draw_trip(); hint = "type the words  ·  esc: go home"; }
-    else if (in_temple) { draw_temple(); hint = "type a prayer  ·  esc: go home"; }
+    else if (in_temple) { draw_temple(); hint = "type a name  ·  esc: go home"; }
     else {
         draw_mountain();
         shop_lines();
         if (cook.on) hint = "l / r (or the arrows): keep the pointer in the red zone";
     }
     input_line(hint);
-    refresh();
 }
 
 // ---------------------------------------------------------------- main
+
+// ---------------------------------------------------------------- the window
+
+// a font file: assets/ next to the binary, or in the current folder
+static Font load_font(const char *name, int px) {
+    static int cps[512];
+    int n = 0;
+    for (int c = 32; c < 127; c++) cps[n++] = c;
+    static const int extra[] = {0xB7, 0xD7, 0x2190, 0x2192, 0x2500, 0x2501,   // blocks (█ ▀ ▄ ░ ▒ ▓) are painted, not drawn from the font
+                                0x25B2, 0x2600, 0x2601, 0x263E, 0x266A, 0x2022, 0x203F};
+    for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) cps[n++] = extra[i];
+    char path[PATH_MAX];
+    const char *dirs[] = {GetApplicationDirectory(), "./", NULL};
+    for (int i = 0; dirs[i]; i++) {
+        snprintf(path, sizeof path, "%sassets/%s", dirs[i], name);
+        if (FileExists(path)) {
+            Font f = LoadFontEx(path, px * 2, cps, n);   // twice the size, scaled down: sharper
+            SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
+            return f;
+        }
+    }
+    return GetFontDefault();
+}
+
+static void screen_size(void) {
+    W = (int)(GetScreenWidth() / cell_w);
+    H = (int)(GetScreenHeight() / cell_h);
+    if (W > MAXCOLS) W = MAXCOLS;
+    if (H > MAXROWS) H = MAXROWS;
+}
+
+static void screen_open(void) {
+    const char *px = getenv("CLOUDFARM_FONT_PX");
+    if (px) font_px = atoi(px);
+    SetTraceLogLevel(LOG_WARNING);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
+    InitWindow(1100, 660, "cloudfarm");
+    SetExitKey(KEY_NULL);                          // esc is for the game
+    SetTargetFPS(60);
+    font = load_font("DejaVuSansMono.ttf", font_px);
+    font_bold = load_font("DejaVuSansMono-Bold.ttf", font_px);
+    Vector2 m = MeasureTextEx(font, "M", font_px, 0);
+    cell_w = m.x > 1 ? m.x : font_px * 0.6f;
+    cell_h = font_px * 1.2f;
+    SetWindowSize((int)(100 * cell_w), (int)(30 * cell_h));   // 100 x 30 cells
+    SetWindowMinSize((int)(90 * cell_w), (int)(24 * cell_h));
+    // colours: text-only pairs (fg on the screen), and boxes (fg on bg)
+    Color none = SCREEN_BG;
+    set_pair(0, TEXT_FG, none, 0);
+    set_pair(C_CLOUD, (Color){120, 210, 230, 255}, none, 0);
+    set_pair(C_CORN, (Color){240, 200, 60, 255}, none, 0);
+    set_pair(C_SUN, (Color){255, 210, 80, 255}, none, 0);
+    set_pair(C_TYPED, (Color){120, 220, 110, 255}, none, 0);
+    set_pair(C_GOLEM, (Color){200, 120, 220, 255}, none, 0);
+    set_pair(C_BAT, (Color){230, 80, 70, 255}, none, 0);
+    set_pair(C_DANGER, (Color){235, 80, 70, 255}, none, 0);
+    set_pair(C_DIM, TEXT_FG, none, 0);
+    set_pair(C_TYPO, (Color){235, 80, 70, 255}, none, 0);
+    set_pair(C_ROCK, (Color){120, 118, 112, 255}, none, 0);
+    set_pair(C_GREEN, (Color){110, 190, 90, 255}, none, 0);
+    set_pair(C_WATER, (Color){90, 140, 220, 255}, none, 0);
+    set_pair(C_OWL, (Color){240, 220, 160, 255}, none, 0);
+    Color ink = {20, 20, 20, 255};
+    set_pair(B_HERO, ink, (Color){90, 190, 80, 255}, 1);
+    set_pair(B_CORN, ink, (Color){240, 200, 60, 255}, 1);
+    set_pair(B_STALK, ink, (Color){50, 130, 50, 255}, 1);
+    set_pair(B_BAT, (Color){250, 240, 240, 255}, (Color){200, 50, 50, 255}, 1);
+    set_pair(B_GOLEM, ink, (Color){170, 110, 200, 255}, 1);
+    set_pair(B_POT, ink, (Color){130, 130, 135, 255}, 1);
+    set_pair(B_SOUP, ink, (Color){210, 70, 50, 255}, 1);
+    set_pair(B_OWL, ink, (Color){235, 230, 215, 255}, 1);
+    set_pair(B_BEAST, ink, (Color){235, 140, 50, 255}, 1);
+    set_pair(B_ROCK, ink, (Color){165, 165, 160, 255}, 1);
+    set_pair(B_PLANT, ink, (Color){80, 170, 90, 255}, 1);
+    set_pair(B_SUNK, (Color){220, 230, 250, 255}, (Color){40, 70, 140, 255}, 1);
+    screen_size();
+}
+
+// keys: typed letters come as characters; backspace, enter, esc as keys
+static void read_keys(void) {
+    int ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    int c;
+    while ((c = GetCharPressed()) != 0) if (c >= 32 && c < 127 && !ctrl) key(c);
+    if (IsKeyPressed(KEY_ESCAPE)) key(27);
+    if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) key(127);
+    if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) key('\n');
+    if (ctrl && (IsKeyPressed(KEY_W) || IsKeyPressed(KEY_U))) key(23);
+    if (ctrl && IsKeyPressed(KEY_C)) quit = 1;
+}
+
+static void screen_paint(void) {
+    BeginDrawing();
+    ClearBackground(SCREEN_BG);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            Cell *c = &grid[y][x];
+            int p = (int)(c->a & 0xff);
+            Color fg = pal[p].fg, bg = pal[p].bg;
+            int has_bg = pal[p].has_bg;
+            if (c->a & A_REVERSE) { Color t = fg; fg = has_bg ? bg : SCREEN_BG; bg = t; has_bg = 1; }
+            if (c->a & A_DIM) fg.a = 130;
+            if ((c->a & A_BOLD) && !has_bg) { fg.r = (unsigned char)(fg.r + (255 - fg.r) / 5); fg.g = (unsigned char)(fg.g + (255 - fg.g) / 5); fg.b = (unsigned char)(fg.b + (255 - fg.b) / 5); }
+            float px = x * cell_w, py = y * cell_h;
+            float x0 = floorf(px), y0 = floorf(py), x1 = floorf(px + cell_w), y1 = floorf(py + cell_h);
+            Rectangle r = {x0, y0, x1 - x0, y1 - y0};   // edge to edge: no gaps, no overlaps
+            if (has_bg) DrawRectangleRec(r, bg);
+            int ch = c->ch;
+            if (!ch || ch == ' ') continue;
+            switch (ch) {                              // blocks: rectangles, no gaps
+            case 0x2588: DrawRectangleRec(r, fg); continue;
+            case 0x2580: DrawRectangleRec((Rectangle){r.x, r.y, r.width, floorf(r.height / 2)}, fg); continue;
+            case 0x2584: DrawRectangleRec((Rectangle){r.x, r.y + floorf(r.height / 2), r.width, r.height - floorf(r.height / 2)}, fg); continue;
+            case 0x2591: fg.a = fg.a / 4; DrawRectangleRec(r, fg); continue;
+            case 0x2592: fg.a = fg.a / 2; DrawRectangleRec(r, fg); continue;
+            case 0x2593: fg.a = fg.a * 3 / 4; DrawRectangleRec(r, fg); continue;
+            }
+            Font *f = (c->a & A_BOLD) && font_bold.texture.id ? &font_bold : &font;
+            DrawTextCodepoint(*f, ch, (Vector2){px, py + (cell_h - font_px) / 2}, font_px, fg);
+            if (c->a & A_UNDERLINE) DrawRectangle((int)px, (int)(py + cell_h - 2), (int)ceilf(cell_w), 2, fg);
+        }
+    if (cursor_x >= 0 && fmod(GetTime(), 1.0) < 0.6)   // a blinking cursor
+        DrawRectangle((int)(cursor_x * cell_w), (int)(cursor_y * cell_h + 2), 2, (int)cell_h - 4, TEXT_FG);
+    EndDrawing();
+}
 
 static void on_signal(int sig) { (void)sig; quit = 1; }
 
@@ -1299,49 +1444,13 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
 
-    initscr();
-    cbreak();
-    noecho();
-    keypad(stdscr, TRUE);
-    set_escdelay(25);
-    timeout(33);
-    if (has_colors()) {
-        start_color();
-        use_default_colors();
-        init_pair(C_CLOUD, COLOR_CYAN, -1);
-        init_pair(C_CORN, COLOR_YELLOW, -1);
-        init_pair(C_SUN, COLOR_YELLOW, -1);
-        init_pair(C_TYPED, COLOR_GREEN, -1);
-        init_pair(C_GOLEM, COLOR_MAGENTA, -1);
-        init_pair(C_BAT, COLOR_RED, -1);
-        init_pair(C_DANGER, COLOR_RED, -1);
-        init_pair(C_DIM, COLOR_WHITE, -1);
-        init_pair(C_TYPO, COLOR_RED, -1);
-        init_pair(C_ROCK, COLOR_WHITE, -1);
-        init_pair(C_GREEN, COLOR_GREEN, -1);
-        init_pair(C_WATER, COLOR_BLUE, -1);
-        init_pair(C_OWL, COLOR_YELLOW, -1);
-        int rich = COLORS >= 256;                    // orange and grey where the terminal has them
-        init_pair(B_HERO, COLOR_BLACK, COLOR_GREEN);
-        init_pair(B_CORN, COLOR_BLACK, COLOR_YELLOW);
-        init_pair(B_STALK, COLOR_BLACK, rich ? 28 : COLOR_GREEN);
-        init_pair(B_BAT, COLOR_WHITE, COLOR_RED);
-        init_pair(B_GOLEM, COLOR_BLACK, COLOR_MAGENTA);
-        init_pair(B_POT, COLOR_BLACK, rich ? 245 : COLOR_WHITE);
-        init_pair(B_SOUP, COLOR_BLACK, COLOR_RED);
-        init_pair(B_OWL, COLOR_BLACK, COLOR_WHITE);
-        init_pair(B_BEAST, COLOR_BLACK, rich ? 208 : COLOR_RED);
-        init_pair(B_ROCK, COLOR_BLACK, rich ? 248 : COLOR_WHITE);
-        init_pair(B_PLANT, COLOR_BLACK, rich ? 34 : COLOR_GREEN);
-        init_pair(B_SUNK, COLOR_WHITE, COLOR_BLUE);
-    }
-    getmaxyx(stdscr, H, W);
+    screen_open();
 
     double real_prev = now(), last_save = 0;
     gclock = 1;
-    while (!quit) {
-        int ch;
-        while ((ch = getch()) != ERR) if (ch != KEY_RESIZE) key(ch);
+    while (!quit && !WindowShouldClose()) {
+        screen_size();
+        read_keys();
         double rt = now(), dt = rt - real_prev;
         real_prev = rt;
         if (dt > 0.5) dt = 0.5;
@@ -1350,11 +1459,16 @@ int main(int argc, char **argv) {
         mountain_tick(dt);              // the mountain works while you are away, too
         piano_tick(dt);
         trip_tick(dt);
+        if (cook.on && at_home() && blen == 0) {   // l / r held down: the pointer glides
+            int dir = (IsKeyDown(KEY_R) || IsKeyDown(KEY_RIGHT)) - (IsKeyDown(KEY_L) || IsKeyDown(KEY_LEFT));
+            if (dir) cook_move(dir * cfg.ptr_speed * dt / cfg.speed);
+        }
         if (blen && !any_prefix(buf)) clear_buf();
         draw();
+        screen_paint();
         if (gclock - last_save > cfg.autosave_secs) { save(); last_save = gclock; }
     }
-    endwin();
+    CloseWindow();
     save();
     printf("saved: %s " CLOUD ", ore %s, wood %s, reed %s\n", num(st.clouds), num(st.ore), num(st.wood), num(st.reed));
     return 0;
