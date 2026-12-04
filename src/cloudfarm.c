@@ -79,7 +79,8 @@ static struct {
     double trip_secs;
     double mine_every, mine_life, mine_max;
     double forest_every, forest_slow, forest_fast, owl_chance;
-    double swamp_show, swamp_answer;
+    double swamp_show, swamp_letter, swamp_answer, swamp_easy;
+    double owl_start;
     // other
     double goal, autosave_secs, speed;
 } cfg = {
@@ -92,9 +93,10 @@ static struct {
     .golem_batch = 5, .golem_cook = 6, .golem_quality = 0.6,
     .piano_boost = 1, .piano_decay = 1, .piano_hit = 3, .note_speed = 20, .note_every = 0.7, .note_lead = 3,
     .trip_secs = 40,
-    .mine_every = 0.9, .mine_life = 3.2, .mine_max = 4,
+    .mine_every = 1.35, .mine_life = 6.4, .mine_max = 4,
     .forest_every = 1.2, .forest_slow = 6, .forest_fast = 13, .owl_chance = 0.08,
-    .swamp_show = 1.5, .swamp_answer = 5,
+    .swamp_show = 1.2, .swamp_letter = 0.15, .swamp_answer = 5, .swamp_easy = 0.6,
+    .owl_start = 1,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -141,7 +143,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_answer), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(owl_start), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -273,6 +275,7 @@ static struct {
     int got;
     int owl_found;
     char sw[WLEN]; double sw_born; int sw_on; double sw_next;
+    char missed[WLEN]; double missed_at;      // a typo on a sunk word: it's gone, show what it was
     int finished; double finished_at;
 } trip;
 
@@ -720,8 +723,10 @@ static void piano_key(int ch) {
 static const char *trip_word(void) {
     const char *const *list = trip.place == PLACE_MINE ? ROCKS : trip.place == PLACE_FOREST ? ANIMALS : PLANTS;
     int n = trip.place == PLACE_MINE ? NROCKS : trip.place == PLACE_FOREST ? NANIMALS : NPLANTS;
+    int easy = trip.place == PLACE_SWAMP && frand(0, 1) < cfg.swamp_easy;   // the swamp: often a short word
     for (int tries = 0; tries < 200; tries++) {
         const char *w = list[rand() % n];
+        if (easy && strlen(w) > 5) continue;
         int dup = 0;
         for (int i = 0; i < 8; i++) if (trip.things[i].on && !strcmp(trip.things[i].word, w)) dup = 1;
         if (!dup) return w;
@@ -744,6 +749,10 @@ static int cell_free(double x, double y, int w) {
     }
     return 1;
 }
+
+// the swamp: a word shows a bit longer the longer it is, then sinks
+static double swamp_show(void) { return cfg.swamp_show + cfg.swamp_letter * (double)strlen(trip.sw); }
+static int swamp_sunk(void) { return trip.sw_on && gclock - trip.sw_born >= swamp_show(); }
 
 static void trip_start(int place) {
     memset(&trip, 0, sizeof trip);
@@ -824,7 +833,7 @@ static void trip_tick(double dt) {
                     break;
                 }
     } else {                                        // the swamp: a word shows up, sinks, type it from memory
-        if (trip.sw_on && gclock - trip.sw_born > cfg.swamp_show + cfg.swamp_answer) {
+        if (trip.sw_on && gclock - trip.sw_born > swamp_show() + cfg.swamp_answer) {
             trip.sw_on = 0; trip.sw_next = gclock + 0.8;
         }
         if (!trip.sw_on && gclock >= trip.sw_next) {
@@ -852,7 +861,7 @@ static double bless_cost(int i) { return ceil(bless[i].cost * pow(bless[i].growt
 
 static int each_target(TargetFn f, void *ctx) {
     if (trip.place && !trip.finished) {
-        if (trip.place == PLACE_SWAMP) return trip.sw_on && f(trip.sw, T_SWAMP, 0, ctx);
+        if (trip.place == PLACE_SWAMP) return swamp_sunk() && f(trip.sw, T_SWAMP, 0, ctx);   // only once it has sunk
         for (int i = 0; i < 8; i++)
             if (trip.things[i].on && f(trip.things[i].word, T_TRIP, i, ctx)) return 1;
         return 0;
@@ -985,7 +994,20 @@ static void key(int ch) {
     if (ch == ' ' && blen == 0) return;
     buf[blen] = (char)ch;
     buf[blen + 1] = '\0';
-    if (!any_prefix(buf)) { buf[blen] = '\0'; st.typos++; typo_until = gclock + 0.2; return; }
+    if (trip.place == PLACE_SWAMP && !trip.finished && !swamp_sunk()) { buf[blen] = '\0'; return; }   // wait till it sinks
+    if (!any_prefix(buf)) {
+        buf[blen] = '\0';
+        st.typos++;
+        typo_until = gclock + 0.2;
+        if (trip.place == PLACE_SWAMP && !trip.finished) {   // in the swamp a typo is a miss: the word is gone
+            snprintf(trip.missed, WLEN, "%s", trip.sw);
+            trip.missed_at = gclock;
+            trip.sw_on = 0;
+            trip.sw_next = gclock + 1.5;
+            clear_buf();
+        }
+        return;
+    }
     blen++;
     if (!each_target(longer_fn, buf)) complete();
 }
@@ -1256,7 +1278,7 @@ static void draw_trip(void) {
         hline_u(bottom - 4, 1, W - 2, "~", COLOR_PAIR(C_WATER) | A_BOLD);
         if (trip.sw_on) {
             int n = (int)strlen(trip.sw), x = W / 2 - n / 2 - 1, y = bottom - 7;
-            if (gclock - trip.sw_born < cfg.swamp_show) thing_at(y, x, trip.sw, B_PLANT, A_BOLD | COLOR_PAIR(C_GREEN));
+            if (!swamp_sunk()) thing_at(y, x, trip.sw, B_PLANT, A_BOLD | COLOR_PAIR(C_GREEN));
             else {
                 char sunk[WLEN];
                 for (int i = 0; i < n; i++) sunk[i] = i < blen && !strncmp(trip.sw, buf, (size_t)blen) ? trip.sw[i] : '~';
@@ -1265,6 +1287,10 @@ static void draw_trip(void) {
                 fill_box(y + 4, x, n + 2, 2, B_SUNK, NULL);       // under the water now
                 put(y + 7, W / 2 - 14, "it sank. type it from memory", DIM);
             }
+        } else if (gclock - trip.missed_at < 1.5 && trip.missed[0]) {   // a typo: what it was
+            char m[64];
+            snprintf(m, sizeof m, "missed: it was \"%s\"", trip.missed);
+            put(bottom - 5, W / 2 - (int)strlen(m) / 2, m, COLOR_PAIR(C_DANGER) | A_BOLD);
         }
     }
     if (trip.finished) {
@@ -1435,6 +1461,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     load();
+    if (cfg.owl_start) st.owl = 1;                 // for now the owl is there from the start
     me.load = st.carried;
     if (me.load) me.state = W_BACK;               // back to the cauldron with what you carried
 
