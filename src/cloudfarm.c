@@ -1,8 +1,8 @@
 // cloudfarm: a typing game about a crocodile and a mountain.
 //
 // Inside the mountain corn grows under holes that let the sun in. Ripe
-// cobs fall to the floor, each with a word on it: type the word to pick
-// the cob up. Bats fly in and steal cobs from the floor. Carry the cobs
+// cobs fly to a shelf and stack up, each with a word on it: type the word to
+// pick the cob up (any cob; the ones above fall). Bats steal cobs. Carry the cobs
 // to the cauldron (":cook") and type the recipe step by step: the corn
 // turns into clouds (☁).
 //
