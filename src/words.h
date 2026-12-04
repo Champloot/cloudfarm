@@ -1,56 +1,38 @@
-// Words the corn shoots. Lower case, letters only, 3..12 letters.
-// A word gives more clouds the longer it is (see cloudfarm.ini).
-static const char *const WORDS[] = {
-    "rain", "mist", "dew", "fog", "puff", "fluff", "drizzle", "breeze", "gust", "sky", "blue",
-    "star", "comet", "dawn", "dusk", "noon", "corn", "cob", "husk", "kernel", "silk", "seed",
-    "sprout", "root", "leaf", "barn", "hay", "straw", "fence", "gate", "field", "furrow",
-    "plough", "hoe", "milk", "cheese", "butter", "cream", "bucket", "pail", "stool", "bell",
-    "hen", "egg", "goose", "duck", "pig", "goat", "horse", "mule", "lamb", "tractor", "wheel",
-    "rake", "spade", "shed", "silo", "mill", "pond", "frog", "toad", "snail", "worm", "beetle",
-    "moth", "bee", "honey", "wasp", "apple", "pear", "plum", "cherry", "berry", "melon",
-    "pumpkin", "turnip", "carrot", "onion", "garlic", "radish", "bean", "pea", "lettuce",
-    "cabbage", "soup", "bread", "pie", "jam", "toast", "porridge", "pancake", "muffin", "hat",
-    "boot", "sock", "glove", "scarf", "coat", "button", "pocket", "whistle", "kite", "balloon",
-    "feather", "pillow", "blanket", "nap", "yawn", "dream", "snore", "giggle", "wobble",
-    "bounce", "float", "drift", "hover", "swirl", "twirl", "spin", "zigzag", "ripple", "splash",
-    "sparkle", "glimmer", "thunder", "lightning", "rainbow", "puddle", "umbrella", "weather",
-    "season", "spring", "summer", "autumn", "winter", "frost", "snow", "sleet", "hail",
-    "pebble", "stone", "hill", "valley", "meadow", "brook", "river", "willow", "oak", "birch",
-    "maple", "acorn", "pine", "cone", "moss", "fern", "clover", "daisy", "tulip", "poppy",
-    "lily", "rose", "thistle", "nettle", "dandelion", "owl", "fox", "badger", "hedgehog",
-    "rabbit", "squirrel", "mole", "otter", "beaver", "deer", "moose", "bear", "wolf", "lynx",
-    "ferret", "weasel", "sparrow", "robin", "wren", "finch", "starling", "swallow", "magpie",
-    "pigeon", "dove", "heron", "stork", "swan", "gull", "pelican", "parrot", "kitten", "puppy",
-    "pony", "donkey", "calf", "foal", "piglet", "chick", "duckling", "gosling", "bunny",
-    "lambkin", "haystack", "scarecrow", "windmill", "orchard", "vineyard", "greenhouse",
-    "wheelbarrow", "watering", "trowel", "pitchfork", "lantern", "compost", "harvest", "grain",
-    "barley", "wheat", "oats", "rye", "millet", "sunflower", "lavender", "rosemary", "thyme",
-    "basil", "mint", "parsley", "cucumber", "tomato", "pepper", "zucchini", "eggplant",
-    "spinach", "celery", "broccoli", "potato", "beetroot", "leek", "kale", "strawberry",
-    "raspberry", "blueberry", "gooseberry", "apricot", "peach", "nectarine", "quince", "fig",
-    "grape", "lemon", "lime", "orange", "cupcake", "cookie", "biscuit", "waffle", "pudding",
-    "custard", "caramel", "toffee", "fudge", "pretzel", "noodle", "dumpling", "teapot",
-    "kettle", "saucer", "spoon", "fork", "ladle", "whisk", "napkin", "basket", "jar", "bottle",
-    "cork", "candle", "matchbox", "cottage", "chimney", "doorstep", "window", "curtain",
-    "attic", "cellar", "porch", "hammock", "rocking", "cradle", "quilt", "mitten", "earmuff",
-    "raincoat", "wellies", "slipper", "pajamas", "nightcap", "bathrobe", "apron", "overalls",
-    "fiddle", "banjo", "drum", "trumpet", "tuba", "harmonica", "flute", "accordion", "lullaby",
-    "melody", "chorus", "wander", "ramble", "stroll", "tiptoe", "skip", "hop", "leap", "tumble",
-    "cartwheel", "somersault", "paddle", "murmur", "whisper", "chuckle", "hiccup", "sneeze",
-    "sniffle", "mumble", "grumble", "rumble", "jingle", "jangle", "cozy", "fuzzy", "snug",
-    "soggy", "breezy", "sunny", "cloudy", "misty", "dewy", "frosty", "rosy", "plump", "chubby",
-    "marshmallow", "cinnamon", "nutmeg", "vanilla", "gingerbread", "licorice", "lollipop",
-    "sherbet", "wobbly", "giddy", "sleepy", "grumpy", "happy", "dizzy", "bouncy", "squishy",
-    "crinkly", "sparkly", "moonbeam", "sunbeam", "starlight", "twilight", "daybreak",
-    "nightfall", "sundown", "midnight", "puddles", "pebbles", "bubbles", "noodles", "doodles",
-    "giggles", "wiggles", "cloudberry", "thunderbolt", "snowflake", "raindrop", "dewdrop",
-    "hailstone", "icicle", "butterfly", "dragonfly", "ladybug", "grasshopper", "caterpillar",
-    "firefly", "bumblebee", "tadpole", "minnow", "trout", "salmon", "pike", "carp", "eel",
-    "crayfish", "mushroom", "toadstool", "truffle", "acorns", "chestnut", "walnut", "hazelnut",
-    "almond", "peanut", "riverbank", "hillside", "meadowlark", "countryside", "farmhouse",
-    "henhouse", "pigsty", "stable", "paddock", "pasture", "saddle", "bridle", "horseshoe",
-    "stirrup", "lasso", "rope", "twine", "burlap", "sack", "crate", "barrel", "sundial",
-    "weathervane", "compass", "telescope", "lighthouse", "yodel", "howdy", "giddyup", "moo",
-    "oink", "baa", "cluck", "quack", "neigh",
+// Words for the trips: each place has its own things.
+//   the forest: living things (beasts, birds, fish, insects)
+//   the mine:   rocks and minerals
+//   the swamp:  swamp plants
+// Lower case, letters only.
+
+static const char *const ANIMALS[] = {
+    "fox", "deer", "hare", "wolf", "bear", "boar", "lynx", "badger", "otter", "beaver",
+    "squirrel", "hedgehog", "mole", "weasel", "ferret", "moose", "elk", "bison", "raccoon",
+    "skunk", "rabbit", "mouse", "vole", "shrew", "marten", "mink", "hawk", "eagle", "crow",
+    "raven", "robin", "finch", "wren", "sparrow", "magpie", "jay", "thrush", "woodpecker",
+    "cuckoo", "pheasant", "grouse", "quail", "stork", "heron", "crane", "swan", "duck", "goose",
+    "trout", "salmon", "pike", "carp", "eel", "minnow", "catfish", "bream", "roach", "ant",
+    "bee", "wasp", "beetle", "moth", "butterfly", "ladybug", "cricket", "grasshopper",
+    "dragonfly", "firefly", "spider", "snail", "slug", "worm", "gnat", "frog", "toad", "newt",
+    "lizard", "snake", "viper", "adder", "tortoise", "owlet", "fawn", "cub", "kit",
 };
-#define NWORDS ((int)(sizeof WORDS / sizeof *WORDS))
+#define NANIMALS ((int)(sizeof ANIMALS / sizeof *ANIMALS))
+
+static const char *const ROCKS[] = {
+    "granite", "basalt", "marble", "quartz", "slate", "shale", "flint", "chalk", "limestone",
+    "sandstone", "obsidian", "pumice", "gneiss", "schist", "jasper", "agate", "opal", "onyx",
+    "jade", "ruby", "garnet", "topaz", "beryl", "mica", "feldspar", "gypsum", "talc", "pyrite",
+    "galena", "cinnabar", "malachite", "azurite", "hematite", "magnetite", "coal", "graphite",
+    "sulfur", "halite", "iron", "copper", "tin", "silver", "gold", "nickel", "zinc", "cobalt",
+    "bauxite", "dolomite", "calcite", "fluorite", "tuff", "chert", "clay", "gravel", "amethyst",
+    "emerald", "sapphire", "diamond",
+};
+#define NROCKS ((int)(sizeof ROCKS / sizeof *ROCKS))
+
+static const char *const PLANTS[] = {
+    "reed", "sedge", "rush", "cattail", "bulrush", "moss", "lichen", "fern", "lily", "lotus",
+    "duckweed", "algae", "peat", "iris", "mint", "willow", "alder", "cress", "sundew",
+    "bogbean", "horsetail", "mallow", "sorrel", "nettle", "pondweed", "watercress", "marigold",
+    "arrowhead", "cotton", "sphagnum", "cranberry", "bilberry", "heather", "myrtle", "tansy",
+    "valerian", "meadowsweet", "loosestrife", "hemlock", "spearwort",
+};
+#define NPLANTS ((int)(sizeof PLANTS / sizeof *PLANTS))

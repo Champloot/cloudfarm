@@ -691,15 +691,33 @@ static void piano_key(int ch) {
 
 // ---------------------------------------------------------------- trips
 
-static const char *trip_word(int lo, int hi) {
-    for (int tries = 0; tries < 3000; tries++) {
-        const char *w = WORDS[rand() % NWORDS];
-        int n = (int)strlen(w), dup = 0;
-        if (n < lo || n > hi) continue;
+// a word for the place: a beast, a rock or a plant, not on screen already
+static const char *trip_word(void) {
+    const char *const *list = trip.place == PLACE_MINE ? ROCKS : trip.place == PLACE_FOREST ? ANIMALS : PLANTS;
+    int n = trip.place == PLACE_MINE ? NROCKS : trip.place == PLACE_FOREST ? NANIMALS : NPLANTS;
+    for (int tries = 0; tries < 200; tries++) {
+        const char *w = list[rand() % n];
+        int dup = 0;
         for (int i = 0; i < 8; i++) if (trip.things[i].on && !strcmp(trip.things[i].word, w)) dup = 1;
         if (!dup) return w;
     }
-    return "rock";
+    return list[0];
+}
+
+// Things are boxes with their word above: 3 rows (word, box, box), so the
+// field is cut into cells (the mine) or lanes (the forest) 4 rows high.
+#define TRIP_TOP 3
+#define CELL_W 16
+#define CELL_H 4
+static int trip_rows(void) { return (H - 5 - TRIP_TOP) / CELL_H; }
+
+static int cell_free(double x, double y, int w) {
+    for (int i = 0; i < 8; i++) {
+        Thing *t = &trip.things[i];
+        if (!t->on || (int)t->y != (int)y) continue;
+        if (x < t->x + (int)strlen(t->word) + 4 && t->x < x + w + 4) return 0;
+    }
+    return 1;
 }
 
 static void trip_start(int place) {
@@ -731,8 +749,7 @@ static void trip_tick(double dt) {
         return;
     }
     if (gclock >= trip.until) { trip_end(); return; }
-    int top = 3, bottom = H - 5;
-    if (trip.place == PLACE_MINE) {                 // words show up in the rock and grow over again
+    if (trip.place == PLACE_MINE) {                 // rocks show up and get covered again
         int alive = 0;
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
@@ -743,10 +760,14 @@ static void trip_tick(double dt) {
             for (int i = 0; i < 8; i++)
                 if (!trip.things[i].on) {
                     Thing *t = &trip.things[i];
-                    snprintf(t->word, WLEN, "%s", trip_word(3, 7));
+                    snprintf(t->word, WLEN, "%s", trip_word());
+                    int cols = (W - 4) / CELL_W, placed = 0;
+                    for (int tries = 0; tries < 30 && !placed; tries++) {   // a free cell
+                        double x = 3 + (rand() % cols) * CELL_W, y = TRIP_TOP + (rand() % trip_rows()) * CELL_H;
+                        if (cell_free(x, y, (int)strlen(t->word))) { t->x = x; t->y = y; placed = 1; }
+                    }
+                    if (!placed) break;
                     t->on = 1; t->born = gclock;
-                    t->y = top + rand() % (bottom - top);
-                    t->x = 4 + rand() % (W - 16);
                     trip.next = gclock + cfg.mine_every;
                     break;
                 }
@@ -755,7 +776,7 @@ static void trip_tick(double dt) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
             t->x -= t->speed * dt;
-            if (t->x + (int)strlen(t->word) < 0) t->on = 0;
+            if (t->x + (int)strlen(t->word) + 2 < 0) t->on = 0;
         }
         if (gclock >= trip.next)
             for (int i = 0; i < 8; i++)
@@ -764,9 +785,14 @@ static void trip_tick(double dt) {
                     int owl_out = 0;               // one owl at a time
                     for (int j = 0; j < 8; j++) if (trip.things[j].on && trip.things[j].owl) owl_out = 1;
                     t->owl = !st.owl && !trip.owl_found && !owl_out && frand(0, 1) < cfg.owl_chance;
-                    snprintf(t->word, WLEN, "%s", t->owl ? "hush little owl" : trip_word(3, 7));
+                    snprintf(t->word, WLEN, "%s", t->owl ? "hush little owl" : trip_word());
+                    int placed = 0;
+                    for (int tries = 0; tries < 20 && !placed; tries++) {   // a lane free at the right edge
+                        double y = TRIP_TOP + (rand() % trip_rows()) * CELL_H;
+                        if (cell_free(W - 1, y, (int)strlen(t->word))) { t->y = y; placed = 1; }
+                    }
+                    if (!placed) break;
                     t->on = 1; t->born = gclock;
-                    t->y = top + 1 + rand() % (bottom - top - 1);
                     t->x = W - 1;
                     t->speed = t->owl ? cfg.forest_slow * 0.7 : frand(cfg.forest_slow, cfg.forest_fast);
                     trip.next = gclock + cfg.forest_every;
@@ -777,7 +803,7 @@ static void trip_tick(double dt) {
             trip.sw_on = 0; trip.sw_next = gclock + 0.8;
         }
         if (!trip.sw_on && gclock >= trip.sw_next) {
-            snprintf(trip.sw, WLEN, "%s", trip_word(4, 8));
+            snprintf(trip.sw, WLEN, "%s", trip_word());
             trip.sw_on = 1; trip.sw_born = gclock;
         }
     }
@@ -944,7 +970,8 @@ static void key(int ch) {
 
 // ---------------------------------------------------------------- drawing
 
-enum { C_CLOUD = 1, C_CORN, C_SUN, C_TYPED, C_GOLEM, C_BAT, C_DANGER, C_DIM, C_TYPO, C_ROCK, C_GREEN, C_WATER, C_OWL };
+enum { C_CLOUD = 1, C_CORN, C_SUN, C_TYPED, C_GOLEM, C_BAT, C_DANGER, C_DIM, C_TYPO, C_ROCK, C_GREEN, C_WATER, C_OWL,
+       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK };
 #define DIM (COLOR_PAIR(C_DIM) | A_DIM)
 
 static void put(int y, int x, const char *s, attr_t a) {
@@ -959,13 +986,22 @@ static void putu(int y, int x, const char *s, attr_t a) {
     mvaddstr(y, x, s);
     attroff(a);
 }
-static void sprite(int y, int x, const char *s, attr_t a) {
-    if (y < 0 || y >= H) return;
-    attron(a);
-    for (; *s; s++, x++) if (*s != ' ' && x >= 0 && x < W) mvaddch(y, x, (unsigned char)*s);
-    attroff(a);
-}
 static void hline_u(int y, int x, int n, const char *ch, attr_t a) { for (int i = 0; i < n; i++) putu(y, x + i, ch, a); }
+
+// A box filled with colour (a stand-in for a picture), with an optional
+// label in its top row.
+static void fill_box(int y, int x, int w, int h, int pair, const char *label) {
+    attr_t a = COLOR_PAIR(pair);
+    attron(a);
+    for (int r = 0; r < h; r++)
+        for (int c = 0; c < w; c++)
+            if (y + r >= 0 && y + r < H && x + c >= 0 && x + c < W) mvaddch(y + r, x + c, ' ');
+    attroff(a);
+    if (label) {
+        int lx = x + (w - (int)strlen(label)) / 2;
+        put(y, lx < x ? x : lx, label, a | A_BOLD);
+    }
+}
 
 // a word with what you typed so far highlighted
 static void word_at(int y, int x, const char *w, attr_t base) {
@@ -1007,20 +1043,6 @@ static void input_line(const char *hint) {
     move(iy, 3 + blen);
 }
 
-static const char *const CAULDRON_ART[] = {
-    " .-~~~~~~~~~~~~-. ",
-    " |~~~~~~~~~~~~~~| ",
-    " |              | ",
-    " |              | ",
-    " |              | ",
-    " |              | ",
-    "  '-.________.-'  ",
-    "    /_/    \\_\\    ",
-};
-static const char *const PLAYER[] = {"  .-.  ", " (o o) ", " /|_|\\ ", "  | |  ", " _| |_ "};
-static const char *const GOLEM_ART[] = {" .---. ", " |o o| ", " |_=_| ", " /   \\ "};
-static const char *const OWL_ART[] = {" ,___,", " {O,O}", " /)__)", " -\"-\"-"};
-
 static void draw_mountain(void) {
     int g = ground(), sh = shelf(), night = is_night();
     // the ceiling: three rows of rock, a hole over each stalk
@@ -1030,38 +1052,26 @@ static void draw_mountain(void) {
         for (int y = 1; y <= 3; y++) put(y, x - 2, "     ", 0);
         putu(2, x, night ? "☾" : "☀", night ? COLOR_PAIR(C_WATER) | A_BOLD : COLOR_PAIR(C_SUN) | A_BOLD);
     }
-    // stalks: the cob grows on them row by row
+    // stalks: a green stem, the cob grows on it (a yellow box getting wider)
     for (int s = 0; s < holes(); s++) {
-        int x = stalk_x(s), y = g - 7;
+        int x = stalk_x(s);
         double k = stalks[s].need > 0 ? stalks[s].grown / stalks[s].need : 0;
-        attr_t leaf = COLOR_PAIR(C_GREEN) | A_BOLD, corn = COLOR_PAIR(C_CORN) | A_BOLD;
-        sprite(y, x, "\\  |  /", leaf);
-        sprite(y + 1, x, " \\ | / ", leaf);
-        for (int r = 0; r < 3; r++) {
-            int ripe = k > 0.25 + 0.25 * (2 - r);          // grows from the bottom up
-            sprite(y + 2 + r, x, ripe ? " (@@@) " : "   |   ", ripe ? corn : leaf);
-        }
-        sprite(y + 5, x, " /\\|/\\ ", leaf);
-        sprite(y + 6, x, "   |   ", leaf);
+        fill_box(g - 7, x + 3, 1, 7, B_STALK, NULL);
+        int w = (int)ceil(k * 5);
+        if (w > 0) fill_box(g - 6, x + 1, w > 5 ? 5 : w, 2, B_CORN, NULL);
     }
-    // the cauldron
+    // the cauldron: red on top while it cooks
     int busy = cook.on || me.state == W_WAIT;
     for (int i = 0; i < items[GOLEM].n; i++) busy |= golems[i].state == W_COOK;
-    if (busy) {
-        put(g - 10, CAULDRON_X + 4, ((int)(gclock * 3) & 1) ? " )  (  )  ( " : "(  )  (  ) ", DIM);
-        put(g - 9, CAULDRON_X + 3, ((int)(gclock * 3) & 1) ? "(  )  (  )  " : " )  (  )  ( ", DIM);
-    }
-    for (int r = 0; r < 8; r++) sprite(g - 8 + r, CAULDRON_X, CAULDRON_ART[r], COLOR_PAIR(r == 1 && busy ? C_DANGER : C_ROCK) | A_BOLD);
+    fill_box(g - 6, CAULDRON_X + 1, CAULDRON_W - 2, 6, B_POT, "cauldron");
+    if (busy) fill_box(g - 6, CAULDRON_X + 1, CAULDRON_W - 2, 1, B_SOUP, "cooking");
     // the owl on its perch: awake at night, asleep in the day
     if (items[PERCH].n) {
         int x = owl_x();
         put(8, x, "=======", COLOR_PAIR(C_ROCK) | A_BOLD);
-        if (st.owl) {
-            for (int r = 0; r < 4; r++) sprite(4 + r, x, r == 1 && !night ? " {-,-}" : OWL_ART[r], COLOR_PAIR(C_OWL) | A_BOLD);
-            if (!night) put(4 + ((int)gclock % 2), x + 7, "z", DIM);
-        }
+        if (st.owl) fill_box(5, x + 1, 5, 3, B_OWL, night ? "owl" : "zzz");
     }
-    // the shelf and the stacks of cobs, two rows each
+    // the shelf and the stacks of cobs: yellow boxes, two rows each
     hline_u(sh, SHELF_X - 1, nstacks() * STACK_W + 1, "▀", COLOR_PAIR(C_ROCK) | A_BOLD);
     for (int s = 0; s < nstacks(); s++)
         for (int i = 0; i < stacks[s].n; i++) {
@@ -1069,42 +1079,35 @@ static void draw_mountain(void) {
             int x = stack_cx(s) - 4, y = cob_y(c->h);
             double k = (gclock - c->flew_at) / cfg.fly_secs;
             if (k < 1) {                               // flying from its stalk
-                double x0 = stalk_x(c->from) + 1, y0 = g - 5;
-                int fx = (int)lround(x0 + (x - x0) * k), fy = (int)lround(y0 + (y - y0) * k - 4 * sin(k * 3.14159));
-                put(fy, fx, "(@@@)", COLOR_PAIR(C_CORN) | A_BOLD);
+                double x0 = stalk_x(c->from) + 1, y0 = g - 6;
+                fill_box((int)lround(y0 + (y - y0) * k - 4 * sin(k * 3.14159)), (int)lround(x0 + (x - x0) * k), 5, 1, B_CORN, NULL);
                 continue;
             }
             int hunted = 0;
             for (int b = 0; b < MAXBATS; b++) if (bats[b].on && !bats[b].leaving && bats[b].cob == c->id) hunted = 1;
-            attr_t a = hunted ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD;
-            put(y, x, "/@@@@@@\\", a);
-            put(y + 1, x, "\\@@@@@@/", a);
+            fill_box(y, x, 8, 1, hunted ? B_BAT : B_CORN, NULL);
+            hline_u(y + 1, x, 8, "▀", COLOR_PAIR(hunted ? C_DANGER : C_CORN) | A_BOLD);   // half a row: a gap between cobs
         }
     // the floor; you and the golems walk under the shelf
     hline_u(g, 0, W, "▀", COLOR_PAIR(C_ROCK));
     for (int i = 0; i < items[GOLEM].n; i++) {
         Worker *gm = &golems[i];
         int x = (int)lround(gm->x ? gm->x : home_x(i));
-        for (int r = 0; r < 4; r++) sprite(g - 4 + r, x, r == 1 && gm->state == W_COOK ? " |- -| " : GOLEM_ART[r], COLOR_PAIR(C_GOLEM) | A_BOLD);
-        if (gm->load) { char s[8]; snprintf(s, sizeof s, "@%d", gm->load); put(g - 5, x + 2, s, COLOR_PAIR(C_CORN) | A_BOLD); }
+        fill_box(g - 3, x, 6, 3, B_GOLEM, gm->state == W_COOK ? "cook" : "golem");
+        if (gm->load) { char s[8]; snprintf(s, sizeof s, "%d", gm->load); fill_box(g - 4, x + 2, 2, 1, B_CORN, s); }
     }
     {
         int x = (int)lround(me.x ? me.x : home_x(-1));
-        for (int r = 0; r < 5; r++) sprite(g - 5 + r, x, PLAYER[r], COLOR_PAIR(C_TYPED) | A_BOLD);
-        if (me.load) { char s[16]; snprintf(s, sizeof s, "@%d/%d", me.load, capacity()); put(g - 4, x + 7, s, COLOR_PAIR(C_CORN) | A_BOLD); }
+        fill_box(g - 4, x, 6, 4, B_HERO, "you");
+        if (me.load) { char s[16]; snprintf(s, sizeof s, "%d/%d", me.load, capacity()); fill_box(g - 2, x + 1, (int)strlen(s), 1, B_CORN, s); }
     }
-    // bats, two frames
+    // bats: red squares
     for (int b = 0; b < MAXBATS; b++)
-        if (bats[b].on) {
-            int x = (int)lround(bats[b].x), y = (int)lround(bats[b].y);
-            attr_t a = COLOR_PAIR(C_BAT) | A_BOLD;
-            if ((int)(gclock * 6) & 1) { sprite(y, x, "/\\(oo)/\\", a); sprite(y + 1, x, "  `--'  ", a); }
-            else { sprite(y, x, "  (oo)  ", a); sprite(y + 1, x, "\\/`--'\\/", a); }
-        }
-    // cooking: the bar, top right
+        if (bats[b].on) fill_box((int)lround(bats[b].y), (int)lround(bats[b].x), 4, 2, B_BAT, "bat");
+    // cooking: the bar, over the stalks
     if (cook.on) {
         char s[100];
-        int bw = (int)cfg.bar_w, x = W - bw - 3, y = 10;   // over the stalks, under the owl
+        int bw = (int)cfg.bar_w, x = W - bw - 3, y = 10;
         double half = zone_w() / 2;
         snprintf(s, sizeof s, "cooking %d cobs   l / r   %.0fs", cook.load, cook.left > 0 ? cook.left : 0);
         putu(y, x, s, A_BOLD);
@@ -1121,7 +1124,7 @@ static void draw_mountain(void) {
     } else if (gclock - cook.done_at < 1.5 && cook.result > 0) {
         char s[32];
         snprintf(s, sizeof s, "+%s" CLOUD, num(cook.result));
-        putu(g - 10 - (int)((gclock - cook.done_at) * 2), CAULDRON_X + 6, s, COLOR_PAIR(C_CLOUD) | A_BOLD);
+        putu(g - 8 - (int)((gclock - cook.done_at) * 2), CAULDRON_X + 5, s, COLOR_PAIR(C_CLOUD) | A_BOLD);
     }
 }
 
@@ -1202,48 +1205,43 @@ static void draw_piano(void) {
     put(y + 3, 4, s, A_BOLD);
 }
 
+// a thing on a trip: its word on top (what you type), a box under it
+static void thing_at(int y, int x, const char *word, int pair, attr_t word_attr) {
+    word_at(y, x + 1, word, word_attr);
+    fill_box(y + 1, x, (int)strlen(word) + 2, 2, pair, NULL);
+}
+
 static void draw_trip(void) {
     char s[120];
-    int top = 3, bottom = H - 5;
+    int bottom = H - 5;
     double left = trip.until - gclock;
     snprintf(s, sizeof s, "the %s   %s: %d   %.0fs   esc: go home", place_name(trip.place), place_loot(trip.place), trip.got, left > 0 ? left : 0);
     put(1, 2, s, A_BOLD);
-    if (trip.place == PLACE_MINE) {
-        for (int y = top; y < bottom; y++)
-            for (int x = 1; x < W - 1; x++)
-            {
-                unsigned h = (unsigned)(x * 73856093u ^ y * 19349663u) % 100u;   // speckled rock
-                if (h < 14) putu(y, x, h < 4 ? "▒" : "░", COLOR_PAIR(C_ROCK) | A_DIM);
-            }
+    if (trip.place == PLACE_MINE) {                   // rocks: grey boxes, they fade before they go
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
-            double age = gclock - t->born;
-            attr_t a = age > cfg.mine_life - 1 ? COLOR_PAIR(C_CLOUD) | A_DIM : COLOR_PAIR(C_CLOUD) | A_BOLD;
-            word_at((int)t->y, (int)t->x, t->word, a);
+            int fading = gclock - t->born > cfg.mine_life - 1;
+            thing_at((int)t->y, (int)t->x, t->word, B_ROCK, fading ? DIM : A_BOLD);
         }
-    } else if (trip.place == PLACE_FOREST) {
-        for (int x = 3; x < W; x += 9) { sprite(top, x, "/\\", COLOR_PAIR(C_GREEN)); sprite(top + 1, x - 1, "/  \\", COLOR_PAIR(C_GREEN)); sprite(bottom, x, "||", COLOR_PAIR(C_ROCK)); }
+    } else if (trip.place == PLACE_FOREST) {          // living things: orange boxes running left
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
-            word_at((int)t->y, (int)lround(t->x), t->word, t->owl ? COLOR_PAIR(C_OWL) | A_BOLD : COLOR_PAIR(C_GREEN) | A_BOLD);
-            if (t->owl) sprite((int)t->y - 1, (int)lround(t->x), "{o,o}", COLOR_PAIR(C_OWL) | A_BOLD);
+            thing_at((int)t->y, (int)lround(t->x), t->word, t->owl ? B_OWL : B_BEAST, A_BOLD | COLOR_PAIR(t->owl ? C_OWL : C_CORN));
         }
-    } else {
-        for (int y = top + 2; y < bottom; y++)
-            for (int x = 1; x < W - 1; x++) if ((x * 5 + y * 11 + (int)(gclock * 3)) % 23 == 0) put(y, x, "~", COLOR_PAIR(C_WATER) | A_DIM);
-        int y = (top + bottom) / 2;
+    } else {                                          // a plant shows on the water, then sinks
+        hline_u(bottom - 4, 1, W - 2, "~", COLOR_PAIR(C_WATER) | A_BOLD);
         if (trip.sw_on) {
-            int x = W / 2 - (int)strlen(trip.sw) / 2;
-            if (gclock - trip.sw_born < cfg.swamp_show) word_at(y, x, trip.sw, COLOR_PAIR(C_GREEN) | A_BOLD);
+            int n = (int)strlen(trip.sw), x = W / 2 - n / 2 - 1, y = bottom - 7;
+            if (gclock - trip.sw_born < cfg.swamp_show) thing_at(y, x, trip.sw, B_PLANT, A_BOLD | COLOR_PAIR(C_GREEN));
             else {
                 char sunk[WLEN];
-                int n = (int)strlen(trip.sw);
                 for (int i = 0; i < n; i++) sunk[i] = i < blen && !strncmp(trip.sw, buf, (size_t)blen) ? trip.sw[i] : '~';
                 sunk[n] = '\0';
-                put(y, x, sunk, COLOR_PAIR(C_WATER) | A_BOLD);
-                put(y + 2, W / 2 - 14, "it sank. type it from memory", DIM);
+                put(y + 2, x + 1, sunk, COLOR_PAIR(C_WATER) | A_BOLD);
+                fill_box(y + 4, x, n + 2, 2, B_SUNK, NULL);       // under the water now
+                put(y + 7, W / 2 - 14, "it sank. type it from memory", DIM);
             }
         }
     }
@@ -1323,6 +1321,19 @@ int main(int argc, char **argv) {
         init_pair(C_GREEN, COLOR_GREEN, -1);
         init_pair(C_WATER, COLOR_BLUE, -1);
         init_pair(C_OWL, COLOR_YELLOW, -1);
+        int rich = COLORS >= 256;                    // orange and grey where the terminal has them
+        init_pair(B_HERO, COLOR_BLACK, COLOR_GREEN);
+        init_pair(B_CORN, COLOR_BLACK, COLOR_YELLOW);
+        init_pair(B_STALK, COLOR_BLACK, rich ? 28 : COLOR_GREEN);
+        init_pair(B_BAT, COLOR_WHITE, COLOR_RED);
+        init_pair(B_GOLEM, COLOR_BLACK, COLOR_MAGENTA);
+        init_pair(B_POT, COLOR_BLACK, rich ? 245 : COLOR_WHITE);
+        init_pair(B_SOUP, COLOR_BLACK, COLOR_RED);
+        init_pair(B_OWL, COLOR_BLACK, COLOR_WHITE);
+        init_pair(B_BEAST, COLOR_BLACK, rich ? 208 : COLOR_RED);
+        init_pair(B_ROCK, COLOR_BLACK, rich ? 248 : COLOR_WHITE);
+        init_pair(B_PLANT, COLOR_BLACK, rich ? 34 : COLOR_GREEN);
+        init_pair(B_SUNK, COLOR_WHITE, COLOR_BLUE);
     }
     getmaxyx(stdscr, H, W);
 
