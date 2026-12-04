@@ -60,7 +60,7 @@ static struct {
 } cfg = {
     .grow_min = 3, .grow_max = 3,
     .day_secs = 300, .night_secs = 300, .night_grow = 0.5,
-    .stacks = 4, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6,
+    .stacks = 2, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6,
     .basket = 5, .basket_add = 3, .walk_speed = 16, .pick_secs = 0.5,
     .cob_value = 5, .cook_secs = 10, .bar_w = 40, .zone_w = 9, .zone_speed = 9, .ptr_step = 2,
     .cauldron_mult = 1.5, .bat_min = 12, .bat_max = 22, .bat_fly = 3.5, .owl_scare = 0.8,
@@ -373,20 +373,23 @@ static void load(void) {
 //   H-1     what you type
 
 static int ground(void) { return H - 4; }
-static int shelf(void) { return ground() - 4; }   // you walk under it
-#define CAULDRON_X 2
-#define SHELF_X 15
-#define STACK_W 10
+static int shelf(void) { return ground() - 6; }   // you walk under it
+#define CAULDRON_X 1
+#define CAULDRON_W 18
+#define SHELF_X 24
+#define STACK_W 13
+#define STALK_W 7
 static int nstacks(void) { int n = (int)cfg.stacks; return n < 1 ? 1 : n > NSTACKS ? NSTACKS : n; }
-static int stack_max(void) {
-    int m = (int)cfg.stack_max, room = shelf() - 6;
+static int stack_max(void) {                      // a cob is two rows high
+    int m = (int)cfg.stack_max, room = (shelf() - 6) / 2;
     if (m > room) m = room;
     return m < 1 ? 1 : m > STACK_MAX ? STACK_MAX : m;
 }
 static int stack_cx(int s) { return SHELF_X + s * STACK_W + STACK_W / 2; }
-static int stalk_x(int i) {                       // close together, right of the shelf
-    int x0 = SHELF_X + nstacks() * STACK_W + 5, step = (W - 4 - x0) / MAXHOLES;
-    if (step > 7) step = 7;
+static int cob_y(double h) { return shelf() - 2 - (int)lround(2 * h); }   // the top row of a cob
+static int stalk_x(int i) {                       // the left edge of a stalk; close together, right of the shelf
+    int x0 = SHELF_X + nstacks() * STACK_W + 4, step = (W - 2 - x0 - STALK_W) / (MAXHOLES - 1);
+    if (step > STALK_W + 1) step = STALK_W + 1;
     return x0 + i * step;
 }
 static int is_night(void) { return fmod(st.time, cfg.day_secs + cfg.night_secs) >= cfg.day_secs; }
@@ -394,7 +397,9 @@ static double phase_left(void) {
     double t = fmod(st.time, cfg.day_secs + cfg.night_secs);
     return t < cfg.day_secs ? cfg.day_secs - t : cfg.day_secs + cfg.night_secs - t;
 }
-static int home_x(int golem) { return golem < 0 ? CAULDRON_X + 11 : CAULDRON_X + 11 + 2 * (golem + 1); }
+static int home_x(int golem) { return CAULDRON_X + CAULDRON_W + 1 + (golem < 0 ? 0 : 2 * (golem + 1)); }
+// where one stands to take cobs: by the shelf, without walking between the stacks
+static int stand_x(int golem) { return SHELF_X + nstacks() * STACK_W / 2 - 3 + (golem < 0 ? 0 : 3 * (golem + 1)); }
 
 // ---------------------------------------------------------------- the mountain
 
@@ -447,7 +452,7 @@ static void falls_tick(double dt) {
 
 static int has_owl(void) { return st.owl && items[PERCH].n > 0; }
 static int owl_on_guard(void) { return has_owl() && is_night(); }   // in the day it sleeps
-static int owl_x(void) { return SHELF_X + nstacks() * STACK_W - 6; }
+static int owl_x(void) { return SHELF_X + nstacks() * STACK_W - 1; }
 
 static void send_bat(void) {
     int ids[NSTACKS * STACK_MAX], n = 0;
@@ -485,7 +490,7 @@ static void bats_tick(void) {
         int s = 0, i = 0;
         Cob *c = find_cob(t->cob, &s, &i);
         if (!c) { bat_leave(t); continue; }         // somebody took it first
-        double tx = stack_cx(s) - 1, ty = shelf() - 1 - c->h;
+        double tx = stack_cx(s) - 4, ty = cob_y(c->h) - 1;
         t->x = t->x0 + (tx - t->x0) * k;
         t->y = t->y0 + (ty - t->y0) * k + sin(gclock * 6 + b) * 0.6;
         if (t->scared && k > 0.5) { bat_leave(t); st.scared++; say("the owl scared a bat off"); continue; }
@@ -540,7 +545,7 @@ static void worker_tick(Worker *w, int golem, double dt) {
         }
         int s = 0, i = 0;
         find_cob(w->target, &s, &i);
-        double tx = stack_cx(s) - 2;
+        double tx = stand_x(golem);              // stand by the shelf and take them one by one
         if (fabs(w->x - tx) > 0.3) { walk(w, tx, dt); break; }
         w->taking += dt * boost();
         if (w->taking >= cfg.pick_secs) {
@@ -1002,103 +1007,121 @@ static void input_line(const char *hint) {
     move(iy, 3 + blen);
 }
 
-static const char *const CORN_RIPE[] = {" \\|/ ", " (@) ", "  |  ", "  |  "};
 static const char *const CAULDRON_ART[] = {
-    ".-~~~~~~-.",
-    "|~~~~~~~~|",
-    "|        |",
-    "|        |",
-    "'-.____.-'",
+    " .-~~~~~~~~~~~~-. ",
+    " |~~~~~~~~~~~~~~| ",
+    " |              | ",
+    " |              | ",
+    " |              | ",
+    " |              | ",
+    "  '-.________.-'  ",
+    "    /_/    \\_\\    ",
 };
+static const char *const PLAYER[] = {"  .-.  ", " (o o) ", " /|_|\\ ", "  | |  ", " _| |_ "};
+static const char *const GOLEM_ART[] = {" .---. ", " |o o| ", " |_=_| ", " /   \\ "};
+static const char *const OWL_ART[] = {" ,___,", " {O,O}", " /)__)", " -\"-\"-"};
 
 static void draw_mountain(void) {
     int g = ground(), sh = shelf(), night = is_night();
     // the ceiling: three rows of rock, a hole over each stalk
     for (int y = 1; y <= 3; y++) hline_u(y, 0, W, "▓", COLOR_PAIR(C_ROCK) | (night ? A_DIM : 0));
     for (int s = 0; s < holes(); s++) {
-        int x = stalk_x(s) + 1;
-        for (int y = 1; y <= 3; y++) put(y, x - 1, "   ", 0);
+        int x = stalk_x(s) + STALK_W / 2;
+        for (int y = 1; y <= 3; y++) put(y, x - 2, "     ", 0);
         putu(2, x, night ? "☾" : "☀", night ? COLOR_PAIR(C_WATER) | A_BOLD : COLOR_PAIR(C_SUN) | A_BOLD);
     }
-    // stalks
+    // stalks: the cob grows on them row by row
     for (int s = 0; s < holes(); s++) {
-        int x = stalk_x(s) - 1;
+        int x = stalk_x(s), y = g - 7;
         double k = stalks[s].need > 0 ? stalks[s].grown / stalks[s].need : 0;
-        for (int r = 0; r < 4; r++) {
-            const char *line = CORN_RIPE[r];
-            if (r == 1) line = k < 0.33 ? "  .  " : k < 0.66 ? " (o) " : " (@) ";
-            sprite(g - 4 + r, x, line, COLOR_PAIR(r == 1 ? C_CORN : C_GREEN) | A_BOLD);
+        attr_t leaf = COLOR_PAIR(C_GREEN) | A_BOLD, corn = COLOR_PAIR(C_CORN) | A_BOLD;
+        sprite(y, x, "\\  |  /", leaf);
+        sprite(y + 1, x, " \\ | / ", leaf);
+        for (int r = 0; r < 3; r++) {
+            int ripe = k > 0.25 + 0.25 * (2 - r);          // grows from the bottom up
+            sprite(y + 2 + r, x, ripe ? " (@@@) " : "   |   ", ripe ? corn : leaf);
         }
+        sprite(y + 5, x, " /\\|/\\ ", leaf);
+        sprite(y + 6, x, "   |   ", leaf);
     }
     // the cauldron
     int busy = cook.on || me.state == W_WAIT;
     for (int i = 0; i < items[GOLEM].n; i++) busy |= golems[i].state == W_COOK;
-    if (busy) put(g - 6, CAULDRON_X + 1, ((int)(gclock * 4) & 1) ? " ) ( ) ( " : "( ) ( ) ", DIM);
-    for (int r = 0; r < 5; r++) sprite(g - 5 + r, CAULDRON_X, CAULDRON_ART[r], COLOR_PAIR(r == 1 && busy ? C_DANGER : C_ROCK) | A_BOLD);
+    if (busy) {
+        put(g - 10, CAULDRON_X + 4, ((int)(gclock * 3) & 1) ? " )  (  )  ( " : "(  )  (  ) ", DIM);
+        put(g - 9, CAULDRON_X + 3, ((int)(gclock * 3) & 1) ? "(  )  (  )  " : " )  (  )  ( ", DIM);
+    }
+    for (int r = 0; r < 8; r++) sprite(g - 8 + r, CAULDRON_X, CAULDRON_ART[r], COLOR_PAIR(r == 1 && busy ? C_DANGER : C_ROCK) | A_BOLD);
     // the owl on its perch: awake at night, asleep in the day
     if (items[PERCH].n) {
         int x = owl_x();
-        put(6, x - 1, "=====", COLOR_PAIR(C_ROCK) | A_BOLD);
+        put(8, x, "=======", COLOR_PAIR(C_ROCK) | A_BOLD);
         if (st.owl) {
-            sprite(4, x, night ? "{O,O}" : "{-,-}", COLOR_PAIR(C_OWL) | A_BOLD);
-            sprite(5, x, "/)_)", COLOR_PAIR(C_OWL) | A_BOLD);
-            if (!night) put(3 + ((int)gclock % 2), x + 5, "z", DIM);
+            for (int r = 0; r < 4; r++) sprite(4 + r, x, r == 1 && !night ? " {-,-}" : OWL_ART[r], COLOR_PAIR(C_OWL) | A_BOLD);
+            if (!night) put(4 + ((int)gclock % 2), x + 7, "z", DIM);
         }
     }
-    // the shelf and the stacks of cobs
+    // the shelf and the stacks of cobs, two rows each
     hline_u(sh, SHELF_X - 1, nstacks() * STACK_W + 1, "▀", COLOR_PAIR(C_ROCK) | A_BOLD);
     for (int s = 0; s < nstacks(); s++)
         for (int i = 0; i < stacks[s].n; i++) {
             Cob *c = &stacks[s].c[i];
-            int x = stack_cx(s) - 2, y = sh - 1 - (int)lround(c->h);
+            int x = stack_cx(s) - 4, y = cob_y(c->h);
             double k = (gclock - c->flew_at) / cfg.fly_secs;
             if (k < 1) {                               // flying from its stalk
-                double x0 = stalk_x(c->from), y0 = g - 4;
-                put((int)lround(y0 + (y - y0) * k - 4 * sin(k * 3.14159)), (int)lround(x0 + (x - x0) * k), "@", COLOR_PAIR(C_CORN) | A_BOLD);
+                double x0 = stalk_x(c->from) + 1, y0 = g - 5;
+                int fx = (int)lround(x0 + (x - x0) * k), fy = (int)lround(y0 + (y - y0) * k - 4 * sin(k * 3.14159));
+                put(fy, fx, "(@@@)", COLOR_PAIR(C_CORN) | A_BOLD);
                 continue;
             }
             int hunted = 0;
             for (int b = 0; b < MAXBATS; b++) if (bats[b].on && !bats[b].leaving && bats[b].cob == c->id) hunted = 1;
-            put(y, x, "(@@@)", hunted ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD);
+            attr_t a = hunted ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD;
+            put(y, x, "/@@@@@@\\", a);
+            put(y + 1, x, "\\@@@@@@/", a);
         }
     // the floor; you and the golems walk under the shelf
     hline_u(g, 0, W, "▀", COLOR_PAIR(C_ROCK));
     for (int i = 0; i < items[GOLEM].n; i++) {
         Worker *gm = &golems[i];
         int x = (int)lround(gm->x ? gm->x : home_x(i));
-        putu(g - 1, x, gm->state == W_COOK ? "◖-‿-◗" : "◖•‿•◗", COLOR_PAIR(C_GOLEM) | A_BOLD);
-        if (gm->load) { char s[8]; snprintf(s, sizeof s, "@%d", gm->load); put(g - 2, x + 1, s, COLOR_PAIR(C_CORN) | A_BOLD); }
+        for (int r = 0; r < 4; r++) sprite(g - 4 + r, x, r == 1 && gm->state == W_COOK ? " |- -| " : GOLEM_ART[r], COLOR_PAIR(C_GOLEM) | A_BOLD);
+        if (gm->load) { char s[8]; snprintf(s, sizeof s, "@%d", gm->load); put(g - 5, x + 2, s, COLOR_PAIR(C_CORN) | A_BOLD); }
     }
     {
         int x = (int)lround(me.x ? me.x : home_x(-1));
-        sprite(g - 3, x + 1, "o", COLOR_PAIR(C_TYPED) | A_BOLD);
-        sprite(g - 2, x, "/|\\", COLOR_PAIR(C_TYPED) | A_BOLD);
-        sprite(g - 1, x, "/ \\", COLOR_PAIR(C_TYPED) | A_BOLD);
-        if (me.load) { char s[8]; snprintf(s, sizeof s, "@%d", me.load); put(g - 3, x + 3, s, COLOR_PAIR(C_CORN) | A_BOLD); }
+        for (int r = 0; r < 5; r++) sprite(g - 5 + r, x, PLAYER[r], COLOR_PAIR(C_TYPED) | A_BOLD);
+        if (me.load) { char s[16]; snprintf(s, sizeof s, "@%d/%d", me.load, capacity()); put(g - 4, x + 7, s, COLOR_PAIR(C_CORN) | A_BOLD); }
     }
-    // bats
+    // bats, two frames
     for (int b = 0; b < MAXBATS; b++)
-        if (bats[b].on) sprite((int)lround(bats[b].y), (int)lround(bats[b].x), ((int)(gclock * 8) & 1) ? "^v^" : "/v\\", COLOR_PAIR(C_BAT) | A_BOLD);
-    // cooking: the bar
+        if (bats[b].on) {
+            int x = (int)lround(bats[b].x), y = (int)lround(bats[b].y);
+            attr_t a = COLOR_PAIR(C_BAT) | A_BOLD;
+            if ((int)(gclock * 6) & 1) { sprite(y, x, "/\\(oo)/\\", a); sprite(y + 1, x, "  `--'  ", a); }
+            else { sprite(y, x, "  (oo)  ", a); sprite(y + 1, x, "\\/`--'\\/", a); }
+        }
+    // cooking: the bar, top right
     if (cook.on) {
         char s[100];
-        int x = 2, y = 5, bw = (int)cfg.bar_w;
+        int bw = (int)cfg.bar_w, x = W - bw - 3, y = 10;   // over the stalks, under the owl
         double half = zone_w() / 2;
-        snprintf(s, sizeof s, "cooking %d cobs: keep ▲ in the red zone with l / r   %.0fs", cook.load, cook.left > 0 ? cook.left : 0);
+        snprintf(s, sizeof s, "cooking %d cobs   l / r   %.0fs", cook.load, cook.left > 0 ? cook.left : 0);
         putu(y, x, s, A_BOLD);
-        for (int i = 0; i < bw; i++) {
-            int in = fabs(i + 0.5 - cook.zone) <= half;
-            putu(y + 2, x + i, in ? "█" : "─", in ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
-        }
+        for (int r = 0; r < 2; r++)
+            for (int i = 0; i < bw; i++) {
+                int in = fabs(i + 0.5 - cook.zone) <= half;
+                putu(y + 2 + r, x + i, in ? "█" : "░", in ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+            }
         int pin = fabs(cook.ptr - cook.zone) <= half;
-        putu(y + 3, x + (int)lround(cook.ptr), "▲", pin ? COLOR_PAIR(C_TYPED) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD);
+        putu(y + 4, x + (int)lround(cook.ptr), "▲", pin ? COLOR_PAIR(C_TYPED) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD);
         double q = cook.total > 0 ? cook.in / cook.total : 0;
-        snprintf(s, sizeof s, "in the zone %.0f%%", q * 100);
-        put(y + 4, x, s, DIM);
+        snprintf(s, sizeof s, "in the red %.0f%%", q * 100);
+        put(y + 5, x, s, DIM);
     } else if (gclock - cook.done_at < 1.5 && cook.result > 0) {
         char s[32];
         snprintf(s, sizeof s, "+%s" CLOUD, num(cook.result));
-        putu(g - 6 - (int)((gclock - cook.done_at) * 2), CAULDRON_X + 2, s, COLOR_PAIR(C_CLOUD) | A_BOLD);
+        putu(g - 10 - (int)((gclock - cook.done_at) * 2), CAULDRON_X + 6, s, COLOR_PAIR(C_CLOUD) | A_BOLD);
     }
 }
 
