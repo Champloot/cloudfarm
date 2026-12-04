@@ -58,7 +58,7 @@ static struct {
     // other
     double goal, autosave_secs, speed;
 } cfg = {
-    .grow_min = 6, .grow_max = 10,
+    .grow_min = 1.5, .grow_max = 1.5,
     .day_secs = 300, .night_secs = 300, .night_grow = 0.5,
     .stacks = 4, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6,
     .basket = 5, .basket_add = 3, .walk_speed = 8, .pick_secs = 0.5,
