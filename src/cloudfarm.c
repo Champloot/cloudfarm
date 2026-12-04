@@ -58,10 +58,10 @@ static struct {
     // other
     double goal, autosave_secs, speed;
 } cfg = {
-    .grow_min = 1.5, .grow_max = 1.5,
+    .grow_min = 3, .grow_max = 3,
     .day_secs = 300, .night_secs = 300, .night_grow = 0.5,
     .stacks = 4, .stack_max = 6, .fall_speed = 6, .fly_secs = 0.6,
-    .basket = 5, .basket_add = 3, .walk_speed = 8, .pick_secs = 0.5,
+    .basket = 5, .basket_add = 3, .walk_speed = 16, .pick_secs = 0.5,
     .cob_value = 5, .cook_secs = 10, .bar_w = 40, .zone_w = 9, .zone_speed = 9, .ptr_step = 2,
     .cauldron_mult = 1.5, .bat_min = 12, .bat_max = 22, .bat_fly = 3.5, .owl_scare = 0.8,
     .golem_batch = 5, .golem_cook = 6, .golem_quality = 0.6,
