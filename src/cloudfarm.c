@@ -85,6 +85,12 @@ static struct {
     double rare_chance, epic_chance, legend_chance;   // a thing on a trip: rare, epic, legendary
     double rare_mult, epic_mult, legend_mult;         // x the loot
     double letters_per;                                // a word gives 1 + (length - 1) / letters_per
+    // the forest: a hunt
+    double forest_danger;                 // this share of things are beasts that charge at you
+    double hit_loss, stun_secs;           // a beast that reaches you: wood lost, seconds you can't type
+    double letter_slow;                   // each letter you type of a thing: x its speed
+    double combo_step, combo_max, combo_secs;   // each catch in a row: +step to x loot (up to max); a pause this long ends it
+    double volume;                        // 0: no sound
     // other
     double goal, autosave_secs, speed;
 } cfg = {
@@ -104,6 +110,8 @@ static struct {
     .owl_start = 1,
     .rare_chance = 0.18, .epic_chance = 0.06, .legend_chance = 0.015,
     .rare_mult = 2, .epic_mult = 3, .legend_mult = 5, .letters_per = 3,
+    .forest_danger = 0.3, .hit_loss = 3, .stun_secs = 1, .letter_slow = 0.85,
+    .combo_step = 0.25, .combo_max = 3, .combo_secs = 4, .volume = 0.5,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -169,7 +177,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -261,6 +269,8 @@ static struct {
     int recipe;                   // what you cook next
     double time;                  // game time played: day and night go by it
     long cobs, cooked, stolen, scared, trips, typos;
+    double best_wpm[4];           // by place
+    int best_streak[4];
 } st;
 
 typedef struct { double grown; double need; int ripe; } Stalk;
@@ -306,7 +316,7 @@ static struct {
 // a trip outside
 enum { PLACE_NONE, PLACE_MINE, PLACE_FOREST, PLACE_SWAMP };
 enum { COMMON, RARE, EPIC, LEGEND };
-typedef struct { char word[WLEN]; double x, y, born, speed, life; int on, owl, rare; } Thing;
+typedef struct { char word[WLEN]; double x, y, born, speed, life, hit_at; int on, owl, rare, beast; } Thing;   // beast: it charges at you
 static struct {
     int place;
     double until, next;
@@ -317,6 +327,10 @@ static struct {
     struct { char s[32]; double x, y, at; int rare; } pops[8]; int npop;   // "+3 wood" over what you caught
     char missed[WLEN]; double missed_at;      // a typo on a sunk word: it's gone, show what it was
     int finished; double finished_at;
+    double started, chars;                    // for words a minute: letters of the words you caught
+    int streak, best_streak; double last_catch;   // catches in a row
+    double stun_until, hit_at;                // a beast got you
+    int record;                               // a new best speed this time
 } trip;
 
 static int in_temple;
@@ -370,6 +384,48 @@ static int golem_cap(void) { return (int)(cfg.golem_batch + cfg.backpack_add * i
 static double soil(void) { return 1 + bless[SOIL].step * bless[SOIL].n; }
 static int at_home(void) { return !trip.place && !in_temple && !piano.on; }
 
+// ---------------------------------------------------------------- sound
+//
+// Made here, no files: a click for a letter (higher for each next letter),
+// a chime for a catch, a thud when a beast gets you, a buzz for a typo.
+
+enum { S_KEY, S_CATCH, S_HIT, S_TYPO, NSOUNDS };
+static Sound sounds[NSOUNDS];
+static int sound_ok;
+
+static Sound make_sound(int kind) {
+    int rate = 22050, n = kind == S_KEY ? rate / 30 : kind == S_CATCH ? rate / 5 : kind == S_HIT ? rate / 4 : rate / 8;
+    short *d = MemAlloc((unsigned)n * sizeof *d);
+    for (int i = 0; i < n; i++) {
+        double t = (double)i / rate, k = (double)i / n, v;
+        double env = (1 - k) * (1 - k);
+        if (kind == S_KEY) v = sin(2 * PI * 1200 * t) * env + 0.3 * frand(-1, 1) * env;
+        else if (kind == S_CATCH) v = (sin(2 * PI * (k < 0.4 ? 660 : 990) * t) + 0.5 * sin(2 * PI * 1320 * t)) * 0.6 * (1 - k);
+        else if (kind == S_HIT) v = (sin(2 * PI * (90 - 40 * k) * t) + 0.5 * frand(-1, 1)) * env;
+        else v = (fmod(t * 140, 1) < 0.5 ? 0.5 : -0.5) * (1 - k);
+        d[i] = (short)(fmax(-1, fmin(1, v)) * 12000);
+    }
+    Wave w = {(unsigned)n, (unsigned)rate, 16, 1, d};
+    Sound s = LoadSoundFromWave(w);
+    MemFree(d);
+    return s;
+}
+
+static void sound_open(void) {
+    if (cfg.volume <= 0) return;
+    InitAudioDevice();
+    if (!IsAudioDeviceReady()) return;
+    for (int i = 0; i < NSOUNDS; i++) sounds[i] = make_sound(i);
+    SetMasterVolume((float)cfg.volume);
+    sound_ok = 1;
+}
+
+static void play(int kind, double pitch) {
+    if (!sound_ok) return;
+    SetSoundPitch(sounds[kind], (float)pitch);
+    PlaySound(sounds[kind]);
+}
+
 // ---------------------------------------------------------------- save
 
 static void save_init(void) {
@@ -399,6 +455,7 @@ static void save(void) {
     for (int i = 0; i < NBLESS; i++) fprintf(f, "bless %s %d\n", bless[i].name, bless[i].n);
     for (int i = 0; i < NRECIPES; i++) fprintf(f, "recipe %s %d\n", recipes[i].name, recipes[i].has);
     fprintf(f, "dish %d\n", st.recipe);
+    for (int i = 1; i < 4; i++) fprintf(f, "best %d %.1f %d\n", i, st.best_wpm[i], st.best_streak[i]);
     if (fclose(f) == 0) rename(tmp, save_path);
 }
 
@@ -412,6 +469,11 @@ static void load(void) {
         if (sscanf(line, "item %63s %d %d", k, &p, &n) == 3) {
             for (int i = 0; i < NITEMS; i++)
                 if (!strcmp(k, items[i].name)) { items[i].has_plan = p != 0; items[i].n = n < 0 ? 0 : n > items[i].max ? items[i].max : n; }
+            continue;
+        }
+        double bw;
+        if (sscanf(line, "best %d %lf %d", &p, &bw, &n) == 3) {
+            if (p > 0 && p < 4) { st.best_wpm[p] = bw; st.best_streak[p] = n; }
             continue;
         }
         if (sscanf(line, "recipe %63s %d", k, &n) == 2) {
@@ -818,6 +880,18 @@ static void piano_key(int ch) {
 
 // ---------------------------------------------------------------- trips
 
+// beasts that charge at you in the forest
+static const char *const BEASTS[] = {"wolf", "bear", "boar", "lynx", "bison", "moose", "badger", "wasp", "viper", "adder", "snake", "hornet", "wolverine"};
+#define NBEASTS ((int)(sizeof BEASTS / sizeof *BEASTS))
+
+// catches in a row: x loot. a typo, a beast that gets you or a pause ends it
+static double combo_mult(void) { return fmin(1 + cfg.combo_step * trip.streak, cfg.combo_max); }
+static void combo_break(void) { trip.streak = 0; }
+static double trip_wpm(void) {
+    double secs = fmin(gclock, trip.until) - trip.started;
+    return secs > 1 ? trip.chars / 5 / (secs / 60) : 0;
+}
+
 // a word for the place: a beast, a rock or a plant, not on screen already
 static const char *trip_word(void) {
     const char *const *list = trip.place == PLACE_MINE ? ROCKS : trip.place == PLACE_FOREST ? ANIMALS : PLANTS;
@@ -826,6 +900,9 @@ static const char *trip_word(void) {
     for (int tries = 0; tries < 200; tries++) {
         const char *w = list[rand() % n];
         if (easy && strlen(w) > 5) continue;
+        int beast = 0;
+        if (trip.place == PLACE_FOREST) for (int b = 0; b < NBEASTS; b++) if (!strcmp(w, BEASTS[b])) beast = 1;
+        if (beast) continue;
         int dup = 0;
         for (int i = 0; i < 8; i++) if (trip.things[i].on && !strcmp(trip.things[i].word, w)) dup = 1;
         if (!dup) return w;
@@ -836,6 +913,7 @@ static const char *trip_word(void) {
 // Things are boxes with their word above: 3 rows (word, box, box), so the
 // field is cut into cells (the mine) or lanes (the forest) 4 rows high.
 #define TRIP_TOP 3
+#define FENCE_X 6                     // the forest: you stand left of it
 #define CELL_W 16
 #define CELL_H 4
 static int trip_rows(void) { return (H - 5 - TRIP_TOP) / CELL_H; }
@@ -875,6 +953,7 @@ static void trip_start(int place) {
     trip.until = gclock + cfg.trip_secs;
     trip.next = gclock + 0.5;
     trip.sw_next = gclock + 1;
+    trip.started = gclock;
     blen = 0; buf[0] = '\0';
     st.trips++;
 }
@@ -885,12 +964,15 @@ static const char *place_loot(int p) { return p == PLACE_MINE ? "ore" : p == PLA
 static void trip_end(void) {
     trip.finished = 1;
     trip.finished_at = gclock;
+    double w = trip_wpm();
+    if (trip.chars > 0 && w > st.best_wpm[trip.place]) { st.best_wpm[trip.place] = w; trip.record = 1; }
+    if (trip.best_streak > st.best_streak[trip.place]) st.best_streak[trip.place] = trip.best_streak;
 }
 
 static void trip_tick(double dt) {
     if (!trip.place) return;
     if (trip.finished) {
-        if (gclock - trip.finished_at > 2.5) {
+        if (gclock - trip.finished_at > 4) {
             say("back from the %s with %d %s%s", place_name(trip.place), trip.got, place_loot(trip.place),
                 trip.owl_found ? " and an owl!" : "");
             trip.place = PLACE_NONE;
@@ -922,12 +1004,35 @@ static void trip_tick(double dt) {
                     trip.next = gclock + cfg.mine_every;
                     break;
                 }
-    } else if (trip.place == PLACE_FOREST) {        // words run across, right to left
+    } else if (trip.place == PLACE_FOREST) {        // words run across, right to left; beasts run at you
+        if (trip.streak && gclock - trip.last_catch > cfg.combo_secs) combo_break();
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
             t->x -= t->speed * dt;
-            if (t->x + (int)strlen(t->word) + 2 < 0) t->on = 0;
+            for (int j = 0; j < 8; j++) {            // no overtaking in a lane: a quick one walks behind
+                Thing *u = &trip.things[j];
+                if (j == i || !u->on || (int)u->y != (int)t->y || u->x > t->x) continue;
+                double end = u->x + (double)strlen(u->word) + 3;
+                if (t->x < end) t->x = end;
+            }
+            if (t->beast && t->x <= FENCE_X + 1) {    // it got you
+                t->on = 0;
+                double lost = fmin(cfg.hit_loss, st.wood);
+                st.wood -= lost;
+                trip.got -= (int)lost;
+                if (trip.got < 0) trip.got = 0;
+                combo_break();
+                trip.stun_until = gclock + cfg.stun_secs;
+                trip.hit_at = gclock;
+                blen = 0; buf[0] = '\0';
+                play(S_HIT, 1);
+                int k = trip.npop++ % 8;
+                snprintf(trip.pops[k].s, sizeof trip.pops[k].s, "the %s got you! -%.0f wood", t->word, lost);
+                trip.pops[k].x = FENCE_X + 2; trip.pops[k].y = t->y; trip.pops[k].at = gclock; trip.pops[k].rare = -1;
+                continue;
+            }
+            if (t->x + (int)strlen(t->word) + 2 < 0) t->on = 0;   // it ran away
         }
         if (gclock >= trip.next)
             for (int i = 0; i < 8; i++)
@@ -936,7 +1041,17 @@ static void trip_tick(double dt) {
                     int owl_out = 0;               // one owl at a time
                     for (int j = 0; j < 8; j++) if (trip.things[j].on && trip.things[j].owl) owl_out = 1;
                     t->owl = !st.owl && !trip.owl_found && !owl_out && frand(0, 1) < cfg.owl_chance;
-                    snprintf(t->word, WLEN, "%s", t->owl ? "hush little owl" : trip_word());
+                    t->beast = !t->owl && frand(0, 1) < cfg.forest_danger;
+                    const char *w = t->owl ? "hush little owl" : trip_word();
+                    if (t->beast)
+                        for (int tries = 0; tries < 20; tries++) {   // a beast not on screen already
+                            w = BEASTS[rand() % NBEASTS];
+                            int dup = 0;
+                            for (int j = 0; j < 8; j++) if (trip.things[j].on && !strcmp(trip.things[j].word, w)) dup = 1;
+                            if (!dup) break;
+                        }
+                    snprintf(t->word, WLEN, "%s", w);
+                    t->hit_at = 0;
                     int placed = 0;
                     for (int tries = 0; tries < 20 && !placed; tries++) {   // a lane free at the right edge
                         double y = TRIP_TOP + (rand() % trip_rows()) * CELL_H;
@@ -1067,6 +1182,14 @@ static void clear_buf(void) { blen = 0; buf[0] = '\0'; }
 
 static void loot(const char *w, int rare, double x, double y) {   // a word caught on a trip: ore, wood or reed
     int n = word_loot(w, rare);
+    trip.chars += (double)strlen(w) + 1;
+    play(S_CATCH, 1 + 0.05 * (trip.streak < 10 ? trip.streak : 10));
+    if (trip.place == PLACE_FOREST) {             // in a row: more
+        n = (int)lround(n * combo_mult());
+        trip.streak++;
+        if (trip.streak > trip.best_streak) trip.best_streak = trip.streak;
+        trip.last_catch = gclock;
+    }
     trip.got += n;
     if (trip.place == PLACE_MINE) st.ore += n;
     else if (trip.place == PLACE_FOREST) st.wood += n;
@@ -1115,6 +1238,7 @@ static void key(int ch) {
         return;
     }
     if (trip.place && trip.finished) return;
+    if (trip.place && gclock < trip.stun_until) return;   // knocked down: you can't type for a moment
     // at home the keys move you (see the main loop); enter opens the command line
     if (at_home() && !typing) {
         if (ch == '\n' && !cook.on) typing = 1;
@@ -1140,6 +1264,8 @@ static void key(int ch) {
         buf[blen] = '\0';
         st.typos++;
         typo_until = gclock + 0.2;
+        if (trip.place) play(S_TYPO, 1);
+        if (trip.place == PLACE_FOREST) combo_break();
         if (trip.place == PLACE_SWAMP && !trip.finished) {   // in the swamp a typo is a miss: the word is gone
             snprintf(trip.missed, WLEN, "%s", trip.sw);
             trip.missed_at = gclock;
@@ -1150,13 +1276,19 @@ static void key(int ch) {
         return;
     }
     blen++;
+    if (trip.place) play(S_KEY, 1 + 0.07 * (blen < 12 ? blen : 12));
+    if (trip.place == PLACE_FOREST)               // every letter: what you aim at slows down
+        for (int i = 0; i < 8; i++) {
+            Thing *t = &trip.things[i];
+            if (t->on && !strncmp(t->word, buf, (size_t)blen)) { t->speed *= cfg.letter_slow; t->hit_at = gclock; }
+        }
     if (!each_target(longer_fn, buf)) complete();
 }
 
 // ---------------------------------------------------------------- drawing
 
 enum { C_CLOUD = 1, C_CORN, C_SUN, C_TYPED, C_GOLEM, C_BAT, C_DANGER, C_DIM, C_TYPO, C_ROCK, C_GREEN, C_WATER, C_OWL,
-       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK };
+       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK, B_BEAST_BAD, B_HIT };
 #define DIM (COLOR_PAIR(C_DIM) | A_DIM)
 
 static void cell(int y, int x, int ch, attr_t a) {
@@ -1449,7 +1581,7 @@ static void draw_trip(void) {
     char s[120];
     int bottom = H - 5;
     double left = trip.until - gclock;
-    snprintf(s, sizeof s, "the %s   %s: %d   %.0fs   esc: go home", place_name(trip.place), place_loot(trip.place), trip.got, left > 0 ? left : 0);
+    snprintf(s, sizeof s, "the %s   %s: %d   %.0fs   %.0f wpm   esc: go home", place_name(trip.place), place_loot(trip.place), trip.got, left > 0 ? left : 0, trip_wpm());
     put(1, 2, s, A_BOLD);
     if (trip.place == PLACE_MINE) {                   // rocks: grey boxes, they fade before they go
         for (int i = 0; i < 8; i++) {
@@ -1458,11 +1590,32 @@ static void draw_trip(void) {
             int fading = gclock - t->born > t->life - 1;
             thing_at((int)t->y, (int)t->x, t->word, B_ROCK, fading ? DIM : A_BOLD, t->rare);
         }
-    } else if (trip.place == PLACE_FOREST) {          // living things: orange boxes running left
+    } else if (trip.place == PLACE_FOREST) {          // living things: orange boxes running left; beasts red
+        int hurt = gclock - trip.hit_at < 0.6;
+        for (int y = TRIP_TOP; y < bottom; y++) putu(y, FENCE_X, "┊", hurt ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+        fill_box(H / 2 - 2, 1, 4, 3, hurt ? B_BEAST_BAD : B_HERO, "you");
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
-            thing_at((int)t->y, (int)lround(t->x), t->word, t->owl ? B_OWL : B_BEAST, t->owl ? A_BOLD | COLOR_PAIR(C_OWL) : A_BOLD, t->rare);
+            int x = (int)lround(t->x), y = (int)t->y;
+            thing_at(y, x, t->word, t->owl ? B_OWL : t->beast ? B_BEAST_BAD : B_BEAST,
+                     t->owl ? A_BOLD | COLOR_PAIR(C_OWL) : t->beast ? COLOR_PAIR(C_DANGER) | A_BOLD : A_BOLD, t->rare);
+            int got = blen && !strncmp(t->word, buf, (size_t)blen) ? blen : 0;
+            if (got) {                                // what you typed so far: the box under it is yours
+                attr_t a = COLOR_PAIR(B_HIT) | A_BOLD;
+                for (int c = 0; c < got; c++) { cell(y + 1, x + 1 + c, ' ', a); cell(y + 2, x + 1 + c, ' ', a); }
+                if (gclock - t->hit_at < 0.08) { cell(y + 1, x + got, '*', a); }
+            }
+            if (t->beast && !got) put(y, x + (int)strlen(t->word) + 2, "!", COLOR_PAIR(C_DANGER) | A_BOLD);
+        }
+        // the combo: x loot, and how long it lasts
+        if (trip.streak) {
+            char c[48];
+            double k = 1 - (gclock - trip.last_catch) / cfg.combo_secs;
+            snprintf(c, sizeof c, "x%.2f  %d in a row", combo_mult(), trip.streak);
+            put(1, W - 34, c, COLOR_PAIR(C_CORN) | A_BOLD);
+            int n = (int)lround(12 * (k > 0 ? k : 0));
+            for (int i = 0; i < 12; i++) putu(2, W - 34 + i, i < n ? "█" : "░", i < n ? COLOR_PAIR(C_CORN) : DIM);
         }
     } else {                                          // a plant shows on the water, then sinks
         hline_u(bottom - 4, 1, W - 2, "~", COLOR_PAIR(C_WATER) | A_BOLD);
@@ -1486,11 +1639,19 @@ static void draw_trip(void) {
     for (int i = 0; i < 8; i++) {                    // what you just got, floating up
         double k = gclock - trip.pops[i].at;
         if (!trip.pops[i].s[0] || k > 1.2) continue;
-        putu((int)lround(trip.pops[i].y - k * 2), (int)trip.pops[i].x, trip.pops[i].s, trip.pops[i].rare ? rare_attr(trip.pops[i].rare) : COLOR_PAIR(C_TYPED) | A_BOLD);
+        int r = trip.pops[i].rare;
+        putu((int)lround(trip.pops[i].y - k * 2), (int)trip.pops[i].x, trip.pops[i].s,
+             r < 0 ? COLOR_PAIR(C_DANGER) | A_BOLD : r ? rare_attr(r) : COLOR_PAIR(C_TYPED) | A_BOLD);
     }
     if (trip.finished) {
         snprintf(s, sizeof s, "going home with %d %s%s", trip.got, place_loot(trip.place), trip.owl_found ? " and an owl" : "");
         put(H / 2, W / 2 - (int)strlen(s) / 2, s, COLOR_PAIR(C_TYPED) | A_BOLD | A_REVERSE);
+        snprintf(s, sizeof s, "%.0f words a minute%s (best %.0f)", trip_wpm(), trip.record ? "  new record!" : "", st.best_wpm[trip.place]);
+        put(H / 2 + 2, W / 2 - (int)strlen(s) / 2, s, trip.record ? COLOR_PAIR(C_SUN) | A_BOLD : A_BOLD);
+        if (trip.place == PLACE_FOREST) {
+            snprintf(s, sizeof s, "best run %d in a row (ever %d)", trip.best_streak, st.best_streak[trip.place]);
+            put(H / 2 + 3, W / 2 - (int)strlen(s) / 2, s, DIM);
+        }
     }
 }
 
@@ -1522,7 +1683,7 @@ static Font load_font(const char *name, int px) {
     int n = 0;
     for (int c = 32; c < 127; c++) cps[n++] = c;
     static const int extra[] = {0xB7, 0xD7, 0x2190, 0x2192, 0x2500, 0x2501,   // blocks (█ ▀ ▄ ░ ▒ ▓) are painted, not drawn from the font
-                                0x25B2, 0x2600, 0x2601, 0x263E, 0x266A, 0x2022, 0x203F, 0x2605};
+                                0x25B2, 0x2600, 0x2601, 0x263E, 0x266A, 0x2022, 0x203F, 0x2605, 0x250A};
     for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) cps[n++] = extra[i];
     char path[PATH_MAX];
     const char *dirs[] = {GetApplicationDirectory(), "./", NULL};
@@ -1588,7 +1749,10 @@ static void screen_open(void) {
     set_pair(B_ROCK, ink, (Color){165, 165, 160, 255}, 1);
     set_pair(B_PLANT, ink, (Color){80, 170, 90, 255}, 1);
     set_pair(B_SUNK, (Color){220, 230, 250, 255}, (Color){40, 70, 140, 255}, 1);
+    set_pair(B_BEAST_BAD, (Color){250, 240, 240, 255}, (Color){170, 45, 40, 255}, 1);
+    set_pair(B_HIT, ink, (Color){130, 230, 110, 255}, 1);
     screen_size();
+    sound_open();
 }
 
 // keys: typed letters come as characters; backspace, enter, esc as keys
@@ -1712,6 +1876,7 @@ int main(int argc, char **argv) {
         screen_paint();
         if (gclock - last_save > cfg.autosave_secs) { save(); last_save = gclock; }
     }
+    if (sound_ok) CloseAudioDevice();
     CloseWindow();
     save();
     printf("saved: %s " CLOUD ", ore %s, wood %s, reed %s\n", num(st.clouds), num(st.ore), num(st.wood), num(st.reed));
