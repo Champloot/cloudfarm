@@ -82,6 +82,9 @@ static struct {
     double forest_every, forest_slow, forest_fast, owl_chance;
     double swamp_show, swamp_letter, swamp_answer, swamp_easy;
     double owl_start;
+    double rare_chance, epic_chance, legend_chance;   // a thing on a trip: rare, epic, legendary
+    double rare_mult, epic_mult, legend_mult;         // x the loot
+    double letters_per;                                // a word gives 1 + (length - 1) / letters_per
     // other
     double goal, autosave_secs, speed;
 } cfg = {
@@ -99,6 +102,8 @@ static struct {
     .forest_every = 1.2, .forest_slow = 6, .forest_fast = 13, .owl_chance = 0.08,
     .swamp_show = 1.2, .swamp_letter = 0.15, .swamp_answer = 5, .swamp_easy = 0.6,
     .owl_start = 1,
+    .rare_chance = 0.18, .epic_chance = 0.06, .legend_chance = 0.015,
+    .rare_mult = 2, .epic_mult = 3, .legend_mult = 5, .letters_per = 3,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -125,20 +130,21 @@ static Item items[NITEMS] = {
     [PIANO]    = {"piano",    "play it: everything goes faster",            150, 2, 6, 4, 1.0, 1, 0, 0},
 };
 
-// Recipes: what you cook. Each is the cooking game with its own red square:
-// zone is its width (columns; it is half as many rows high), speed how it
-// moves (porridge: columns a second, wanders; popcorn: jumps a second;
-// stew: turns a second, goes round). value: x clouds; reed: a cob needs.
-enum { R_PORRIDGE, R_POPCORN, R_STEW, NRECIPES };
+// Recipes: what you cook, each a stage of the cooking game. porridge: a red
+// zone rolls along a bar (a / d). stew: a red square wanders over a field
+// (wasd). popcorn: the square sits, then jumps. zone: its width (columns; on
+// the field half as many rows high). speed: columns a second it moves, or
+// jumps a second. value: x clouds. reed: a cob needs.
+enum { R_PORRIDGE, R_STEW, R_POPCORN, NRECIPES };
 typedef struct {
     const char *name, *what;
     double plan, value, zone, speed, reed;
     int has;
 } Recipe;
 static Recipe recipes[NRECIPES] = {
-    [R_PORRIDGE] = {"porridge", "corn. a big slow square",                   0, 1, 12, 7, 0, 1},
-    [R_POPCORN]  = {"popcorn",  "corn. a small square that jumps: x2",      60, 2, 7, 0.8, 0, 0},
-    [R_STEW]     = {"stew",     "corn and a reed a cob. it goes round: x3", 150, 3, 9, 1.1, 1, 0},
+    [R_PORRIDGE] = {"porridge", "corn. the red zone on a bar",                       0, 1, 9, 9, 0, 1},
+    [R_STEW]     = {"stew",     "corn and a reed a cob. a square on a field: x2",  60, 2, 12, 7, 1, 0},
+    [R_POPCORN]  = {"popcorn",  "corn. the square jumps about: x3",               150, 3, 8, 0.8, 0, 0},
 };
 
 // Blessings: prayed for in the temple, paid in clouds, work at once.
@@ -163,7 +169,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(owl_start), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -284,7 +290,6 @@ static struct {
     double left;                      // seconds of cooking left
     double px, py;                    // the cursor (columns, rows of the field)
     double zx, zy, vx, vy, turn_at;   // the red square: its middle, its speed
-    double ang, av;                   // stew: it goes round
     double in, total;                 // seconds in the square / in all
     double done_at, result;
 } cook;
@@ -300,14 +305,16 @@ static struct {
 
 // a trip outside
 enum { PLACE_NONE, PLACE_MINE, PLACE_FOREST, PLACE_SWAMP };
-typedef struct { char word[WLEN]; double x, y, born, speed; int on, owl; } Thing;
+enum { COMMON, RARE, EPIC, LEGEND };
+typedef struct { char word[WLEN]; double x, y, born, speed, life; int on, owl, rare; } Thing;
 static struct {
     int place;
     double until, next;
     Thing things[8];
     int got;
     int owl_found;
-    char sw[WLEN]; double sw_born; int sw_on; double sw_next;
+    char sw[WLEN]; double sw_born; int sw_on; double sw_next; int sw_rare;
+    struct { char s[32]; double x, y, at; int rare; } pops[8]; int npop;   // "+3 wood" over what you caught
     char missed[WLEN]; double missed_at;      // a typo on a sunk word: it's gone, show what it was
     int finished; double finished_at;
 } trip;
@@ -683,6 +690,7 @@ static void use_key(void) {                       // e / f: cook, by the cauldro
 
 static double zone_hw(void) { return zone_w() / 2; }       // half its width, columns
 static double zone_hh(void) { return zone_w() / 4; }       // half its height, rows (a row is two columns tall)
+static int on_bar(void) { return cook.recipe == R_PORRIDGE; }   // the first stage: a bar, not a field
 
 static void zone_keep_in(void) {
     double hw = zone_hw(), hh = zone_hh();
@@ -700,7 +708,6 @@ static void cook_start(void) {
     cook.left = cook_time(cfg.cook_secs);
     cook.px = cook.zx = cfg.field_w / 2;
     cook.py = cook.zy = cfg.field_h / 2;
-    cook.av = recipes[cook.recipe].speed;
     cook.turn_at = gclock + 1;
 }
 
@@ -722,44 +729,34 @@ static void cook_tick(double dt) {
     Recipe *rc = &recipes[cook.recipe];
     double hw = zone_hw(), hh = zone_hh(), sp = rc->speed;
     switch (cook.recipe) {
-    case R_PORRIDGE:                              // wanders, and changes its mind now and then
+    case R_PORRIDGE:                              // rolls along the bar, changes its mind now and then
+    case R_STEW:                                  // wanders over the field
         if (gclock >= cook.turn_at) {
             cook.vx = frand(-sp, sp);
-            cook.vy = frand(-sp, sp) / 2;
+            cook.vy = on_bar() ? 0 : frand(-sp, sp) / 2;
             cook.turn_at = gclock + frand(0.6, 1.4);
         }
         cook.zx += cook.vx * dt;
         cook.zy += cook.vy * dt;
         break;
-    case R_POPCORN:                               // sits, then jumps somewhere else
+    default:                                      // popcorn: sits, then jumps somewhere else
         if (gclock >= cook.turn_at) {
             cook.zx = frand(hw, cfg.field_w - hw);
             cook.zy = frand(hh, cfg.field_h - hh);
             cook.turn_at = gclock + frand(0.7, 1.3) / sp;
         }
         break;
-    default: {                                    // stew: round and round, now and then the other way
-        if (gclock >= cook.turn_at) {
-            cook.av = (rand() % 3 ? (cook.av < 0 ? -1 : 1) : (cook.av < 0 ? 1 : -1)) * sp * frand(0.7, 1.3);
-            cook.turn_at = gclock + frand(1.5, 3);
-        }
-        cook.ang += cook.av * dt;
-        double rx = cfg.field_w / 2 - hw - 1, ry = cfg.field_h / 2 - hh - 0.3;
-        cook.zx = cfg.field_w / 2 + rx * cos(cook.ang);
-        cook.zy = cfg.field_h / 2 + ry * sin(cook.ang);
-        break;
-    }
     }
     zone_keep_in();
     cook.total += dt;
-    if (fabs(cook.px - cook.zx) <= hw && fabs(cook.py - cook.zy) <= hh) cook.in += dt;
+    if (fabs(cook.px - cook.zx) <= hw && (on_bar() || fabs(cook.py - cook.zy) <= hh)) cook.in += dt;
     cook.left -= dt;
     if (cook.left <= 0) cook_finish();
 }
 
 static void cook_move(double dx, double dy) {   // wasd held down
     cook.px = fmin(fmax(cook.px + dx, 1), cfg.field_w - 1);   // the cursor is 2 columns wide
-    cook.py = fmin(fmax(cook.py + dy, 0.5), cfg.field_h - 0.5);
+    if (!on_bar()) cook.py = fmin(fmax(cook.py + dy, 0.5), cfg.field_h - 0.5);
 }
 
 static void mountain_tick(double dt) {
@@ -852,8 +849,24 @@ static int cell_free(double x, double y, int w) {
     return 1;
 }
 
+// rarity: rarer things give more, but run faster, hide sooner, sink sooner
+static int roll_rare(void) {
+    double r = frand(0, 1);
+    return r < cfg.legend_chance ? LEGEND : r < cfg.legend_chance + cfg.epic_chance ? EPIC
+         : r < cfg.legend_chance + cfg.epic_chance + cfg.rare_chance ? RARE : COMMON;
+}
+static double rare_mult(int r) { return r == LEGEND ? cfg.legend_mult : r == EPIC ? cfg.epic_mult : r == RARE ? cfg.rare_mult : 1; }
+static double rare_quick(int r) { return r == LEGEND ? 0.55 : r == EPIC ? 0.7 : r == RARE ? 0.85 : 1; }   // x the time you get
+static const char *rare_name(int r) { return r == LEGEND ? "legendary" : r == EPIC ? "epic" : r == RARE ? "rare" : ""; }
+static const char *rare_stars(int r) { return r == LEGEND ? "★★★" : r == EPIC ? "★★" : r == RARE ? "★" : ""; }
+// a longer word gives more: 1-3 letters 1, 4-6 2, 7-9 3 ... then x rarity
+static int word_loot(const char *w, int rare) {
+    int n = (int)strlen(w);
+    return (int)lround((1 + (n - 1) / (int)(cfg.letters_per > 0 ? cfg.letters_per : 3)) * rare_mult(rare));
+}
+
 // the swamp: a word shows a bit longer the longer it is, then sinks
-static double swamp_show(void) { return cfg.swamp_show + cfg.swamp_letter * (double)strlen(trip.sw); }
+static double swamp_show(void) { return (cfg.swamp_show + cfg.swamp_letter * (double)strlen(trip.sw)) * rare_quick(trip.sw_rare); }
 static int swamp_sunk(void) { return trip.sw_on && gclock - trip.sw_born >= swamp_show(); }
 
 static void trip_start(int place) {
@@ -889,7 +902,7 @@ static void trip_tick(double dt) {
         int alive = 0;
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
-            if (t->on && gclock - t->born > cfg.mine_life) t->on = 0;
+            if (t->on && gclock - t->born > t->life) t->on = 0;
             alive += t->on;
         }
         if (gclock >= trip.next && alive < (int)cfg.mine_max)
@@ -904,6 +917,8 @@ static void trip_tick(double dt) {
                     }
                     if (!placed) break;
                     t->on = 1; t->born = gclock;
+                    t->rare = roll_rare();
+                    t->life = cfg.mine_life * rare_quick(t->rare);
                     trip.next = gclock + cfg.mine_every;
                     break;
                 }
@@ -930,7 +945,8 @@ static void trip_tick(double dt) {
                     if (!placed) break;
                     t->on = 1; t->born = gclock;
                     t->x = W - 1;
-                    t->speed = t->owl ? cfg.forest_slow * 0.7 : frand(cfg.forest_slow, cfg.forest_fast);
+                    t->rare = t->owl ? COMMON : roll_rare();
+                    t->speed = t->owl ? cfg.forest_slow * 0.7 : frand(cfg.forest_slow, cfg.forest_fast) / rare_quick(t->rare);
                     trip.next = gclock + cfg.forest_every;
                     break;
                 }
@@ -940,6 +956,7 @@ static void trip_tick(double dt) {
         }
         if (!trip.sw_on && gclock >= trip.sw_next) {
             snprintf(trip.sw, WLEN, "%s", trip_word());
+            trip.sw_rare = roll_rare();
             trip.sw_on = 1; trip.sw_born = gclock;
         }
     }
@@ -1048,11 +1065,15 @@ static void pray_recipe(int i) {
 
 static void clear_buf(void) { blen = 0; buf[0] = '\0'; }
 
-static void loot(void) {                          // one word on a trip: one ore, wood or reed
-    trip.got++;
-    if (trip.place == PLACE_MINE) st.ore++;
-    else if (trip.place == PLACE_FOREST) st.wood++;
-    else st.reed++;
+static void loot(const char *w, int rare, double x, double y) {   // a word caught on a trip: ore, wood or reed
+    int n = word_loot(w, rare);
+    trip.got += n;
+    if (trip.place == PLACE_MINE) st.ore += n;
+    else if (trip.place == PLACE_FOREST) st.wood += n;
+    else st.reed += n;
+    int k = trip.npop++ % 8;
+    snprintf(trip.pops[k].s, sizeof trip.pops[k].s, "+%d %s%s%s", n, place_loot(trip.place), rare ? "  " : "", rare_name(rare));
+    trip.pops[k].x = x; trip.pops[k].y = y; trip.pops[k].at = gclock; trip.pops[k].rare = rare;
 }
 
 static void complete(void) {
@@ -1062,12 +1083,12 @@ static void complete(void) {
     case T_TRIP: {
         Thing *t = &trip.things[h.idx];
         if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! get a perch for it in the temple"); }
-        else loot();
+        else loot(t->word, t->rare, t->x, t->y);
         t->on = 0;
         break;
     }
     case T_SWAMP:
-        loot();
+        loot(trip.sw, trip.sw_rare, W / 2 - (int)strlen(trip.sw) / 2 - 1, H - 5 - 7);
         trip.sw_on = 0;
         trip.sw_next = gclock + 0.6;
         break;
@@ -1284,8 +1305,20 @@ static void draw_mountain(void) {
         char s[100];
         int fw = (int)cfg.field_w, fh = (int)cfg.field_h, x = W - fw - 3, y = 5;
         double hw = zone_hw(), hh = zone_hh();
-        snprintf(s, sizeof s, "%s: %d cobs   wasd   %.0fs", recipes[cook.recipe].name, cook.load, cook.left > 0 ? cook.left : 0);
+        snprintf(s, sizeof s, "%s: %d cobs   %s   %.0fs", recipes[cook.recipe].name, cook.load, on_bar() ? "a / d" : "wasd", cook.left > 0 ? cook.left : 0);
         putu(y, x, s, A_BOLD);
+        if (on_bar()) {
+            for (int r = 0; r < 2; r++)
+                for (int i = 0; i < fw; i++) {
+                    int in = fabs(i + 0.5 - cook.zx) <= hw;
+                    putu(y + 2 + r, x + i, in ? "█" : "░", in ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+                }
+            int pin = fabs(cook.px - cook.zx) <= hw;
+            putu(y + 4, x + (int)lround(cook.px - 0.5), "▲", pin ? COLOR_PAIR(C_TYPED) | A_BOLD : COLOR_PAIR(C_CORN) | A_BOLD);
+            double q = cook.total > 0 ? cook.in / cook.total : 0;
+            snprintf(s, sizeof s, "in the red %.0f%%", q * 100);
+            put(y + 5, x, s, DIM);
+        } else {
         int cx = (int)floor(cook.px - 1), cy = (int)cook.py;
         int pin = fabs(cook.px - cook.zx) <= hw && fabs(cook.py - cook.zy) <= hh;
         for (int r = 0; r < fh; r++)
@@ -1297,6 +1330,7 @@ static void draw_mountain(void) {
         double q = cook.total > 0 ? cook.in / cook.total : 0;
         snprintf(s, sizeof s, "in the red %.0f%%", q * 100);
         put(y + 1 + fh, x, s, DIM);
+        }
     } else if (gclock - cook.done_at < 1.5 && cook.result > 0) {
         char s[32];
         snprintf(s, sizeof s, "+%s" CLOUD, num(cook.result));
@@ -1394,10 +1428,21 @@ static void draw_piano(void) {
     put(y + 3, 4, s, A_BOLD);
 }
 
-// a thing on a trip: its word on top (what you type), a box under it
-static void thing_at(int y, int x, const char *word, int pair, attr_t word_attr) {
+// a thing on a trip: its word on top (what you type), a box under it;
+// a rare one: its word in its colour, stars in the box
+static attr_t rare_attr(int r) {
+    return r == LEGEND ? COLOR_PAIR(C_SUN) | A_BOLD : r == EPIC ? COLOR_PAIR(C_GOLEM) | A_BOLD : COLOR_PAIR(C_WATER) | A_BOLD;
+}
+static void thing_at(int y, int x, const char *word, int pair, attr_t word_attr, int rare) {
+    if (rare && !(word_attr & A_DIM)) word_attr = rare_attr(rare);
     word_at(y, x + 1, word, word_attr);
-    fill_box(y + 1, x, (int)strlen(word) + 2, 2, pair, NULL);
+    int w = (int)strlen(word) + 2;
+    fill_box(y + 1, x, w, 2, pair, NULL);
+    if (rare) {
+        attr_t a = COLOR_PAIR(pair) | A_BOLD;
+        int n = rare == LEGEND ? 3 : rare == EPIC ? 2 : 1;
+        putu(y + 1, x + (w - n) / 2, rare_stars(rare), a);
+    }
 }
 
 static void draw_trip(void) {
@@ -1410,20 +1455,20 @@ static void draw_trip(void) {
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
-            int fading = gclock - t->born > cfg.mine_life - 1;
-            thing_at((int)t->y, (int)t->x, t->word, B_ROCK, fading ? DIM : A_BOLD);
+            int fading = gclock - t->born > t->life - 1;
+            thing_at((int)t->y, (int)t->x, t->word, B_ROCK, fading ? DIM : A_BOLD, t->rare);
         }
     } else if (trip.place == PLACE_FOREST) {          // living things: orange boxes running left
         for (int i = 0; i < 8; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
-            thing_at((int)t->y, (int)lround(t->x), t->word, t->owl ? B_OWL : B_BEAST, A_BOLD | COLOR_PAIR(t->owl ? C_OWL : C_CORN));
+            thing_at((int)t->y, (int)lround(t->x), t->word, t->owl ? B_OWL : B_BEAST, t->owl ? A_BOLD | COLOR_PAIR(C_OWL) : A_BOLD, t->rare);
         }
     } else {                                          // a plant shows on the water, then sinks
         hline_u(bottom - 4, 1, W - 2, "~", COLOR_PAIR(C_WATER) | A_BOLD);
         if (trip.sw_on) {
             int n = (int)strlen(trip.sw), x = W / 2 - n / 2 - 1, y = bottom - 7;
-            if (!swamp_sunk()) thing_at(y, x, trip.sw, B_PLANT, A_BOLD | COLOR_PAIR(C_GREEN));
+            if (!swamp_sunk()) thing_at(y, x, trip.sw, B_PLANT, A_BOLD | COLOR_PAIR(C_GREEN), trip.sw_rare);
             else {
                 char sunk[WLEN];
                 for (int i = 0; i < n; i++) sunk[i] = i < blen && !strncmp(trip.sw, buf, (size_t)blen) ? trip.sw[i] : '~';
@@ -1437,6 +1482,11 @@ static void draw_trip(void) {
             snprintf(m, sizeof m, "missed: it was \"%s\"", trip.missed);
             put(bottom - 5, W / 2 - (int)strlen(m) / 2, m, COLOR_PAIR(C_DANGER) | A_BOLD);
         }
+    }
+    for (int i = 0; i < 8; i++) {                    // what you just got, floating up
+        double k = gclock - trip.pops[i].at;
+        if (!trip.pops[i].s[0] || k > 1.2) continue;
+        putu((int)lround(trip.pops[i].y - k * 2), (int)trip.pops[i].x, trip.pops[i].s, trip.pops[i].rare ? rare_attr(trip.pops[i].rare) : COLOR_PAIR(C_TYPED) | A_BOLD);
     }
     if (trip.finished) {
         snprintf(s, sizeof s, "going home with %d %s%s", trip.got, place_loot(trip.place), trip.owl_found ? " and an owl" : "");
@@ -1457,7 +1507,7 @@ static void draw(void) {
     else {
         draw_mountain();
         shop_lines();
-        if (cook.on) hint = "wasd (or the arrows): keep the cursor in the red square";
+        if (cook.on) hint = on_bar() ? "a / d (or the arrows): keep the pointer in the red zone" : "wasd (or the arrows): keep the cursor in the red square";
     }
     input_line(hint);
 }
@@ -1472,7 +1522,7 @@ static Font load_font(const char *name, int px) {
     int n = 0;
     for (int c = 32; c < 127; c++) cps[n++] = c;
     static const int extra[] = {0xB7, 0xD7, 0x2190, 0x2192, 0x2500, 0x2501,   // blocks (█ ▀ ▄ ░ ▒ ▓) are painted, not drawn from the font
-                                0x25B2, 0x2600, 0x2601, 0x263E, 0x266A, 0x2022, 0x203F};
+                                0x25B2, 0x2600, 0x2601, 0x263E, 0x266A, 0x2022, 0x203F, 0x2605};
     for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) cps[n++] = extra[i];
     char path[PATH_MAX];
     const char *dirs[] = {GetApplicationDirectory(), "./", NULL};
