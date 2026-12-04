@@ -1325,7 +1325,7 @@ static void screen_size(void) {
 static void screen_open(void) {
     const char *px = getenv("CLOUDFARM_FONT_PX");
     if (px) font_px = atoi(px);
-    SetTraceLogLevel(LOG_WARNING);
+    SetTraceLogLevel(LOG_ERROR);                   // Wayland warns that it cannot place the window: harmless
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
     InitWindow(1100, 660, "cloudfarm");
     SetExitKey(KEY_NULL);                          // esc is for the game
