@@ -154,8 +154,8 @@ typedef struct {
 } Recipe;
 static Recipe recipes[NRECIPES] = {
     [R_PORRIDGE] = {"porridge", "corn. the red zone on a bar",                       0, 1, 9, 9, 0, 1},
-    [R_STEW]     = {"stew",     "corn and a reed a cob. a square on a field: x2",  60, 2, 12, 7, 1, 0},
-    [R_POPCORN]  = {"popcorn",  "corn. the square jumps about: x3",               150, 3, 8, 0.8, 0, 0},
+    [R_STEW]     = {"stew",     "corn and a reed a cob. a square on a field: x2",  60, 2, 7, 11, 1, 0},
+    [R_POPCORN]  = {"popcorn",  "corn. the square jumps about: x3",               150, 3, 6, 0.8, 0, 0},
 };
 
 // Blessings: prayed for in the temple, paid in clouds, work at once.
@@ -782,8 +782,10 @@ static void cook_start(void) {
     cook.recipe = st.recipe;
     cook.load = st.carried;
     cook.left = cook_time(cfg.cook_secs);
-    cook.px = cook.zx = cfg.field_w / 2;
-    cook.py = cook.zy = cfg.field_h / 2;
+    cook.px = cfg.field_w / 2;                    // the cursor in the middle, the square somewhere else
+    cook.py = cfg.field_h / 2;
+    cook.zx = frand(0, 1) < 0.5 ? zone_hw() : cfg.field_w - zone_hw();
+    cook.zy = on_bar() ? cook.py : frand(zone_hh(), cfg.field_h - zone_hh());
     cook.turn_at = gclock + 1;
 }
 
@@ -807,9 +809,9 @@ static void cook_tick(double dt) {
     switch (cook.recipe) {
     case R_PORRIDGE:                              // rolls along the bar, changes its mind now and then
     case R_STEW:                                  // wanders over the field
-        if (gclock >= cook.turn_at) {
-            cook.vx = frand(-sp, sp);
-            cook.vy = on_bar() ? 0 : frand(-sp, sp) / 2;
+        if (gclock >= cook.turn_at) {         // never lazy: at least half its speed each way
+            cook.vx = (rand() % 2 ? 1 : -1) * frand(0.5, 1) * sp;
+            cook.vy = on_bar() ? 0 : (rand() % 2 ? 1 : -1) * frand(0.5, 1) * sp / 2;
             cook.turn_at = gclock + frand(0.6, 1.4);
         }
         cook.zx += cook.vx * dt;
