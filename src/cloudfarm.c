@@ -48,9 +48,10 @@ typedef unsigned attr_t;
 #define A_UNDERLINE 0x800u
 #define MAXCOLS 400
 #define MAXROWS 160
-typedef struct { int ch; attr_t a; } Cell;
+typedef struct { int ch; attr_t a; float dx; } Cell;   // dx: drawn this many columns to the right (smooth motion)
 static Cell grid[MAXROWS][MAXCOLS];
 static int cursor_x = -1, cursor_y = -1;
+static float draw_dx;                  // what cell() gives the cells it writes
 static struct { Color fg, bg; int has_bg; } pal[64];
 static Font font, font_bold;
 static float cell_w, cell_h;
@@ -107,14 +108,14 @@ static struct {
     .piano_boost = 1, .piano_decay = 1, .piano_hit = 3, .note_speed = 20, .note_every = 0.7, .note_lead = 3,
     .trip_secs = 40,
     .mine_every = 1.35, .mine_life = 6.4, .mine_max = 4,
-    .forest_every = 1.2, .forest_slow = 6, .forest_fast = 13, .owl_chance = 0.08,
+    .forest_every = 1.2, .forest_slow = 2.5, .forest_fast = 4.5, .owl_chance = 0.08,
     .swamp_show = 1.2, .swamp_letter = 0.15, .swamp_answer = 5, .swamp_easy = 0.6,
     .owl_start = 1,
     .rare_chance = 0.18, .epic_chance = 0.06, .legend_chance = 0.015,
     .rare_mult = 2, .epic_mult = 3, .legend_mult = 5, .letters_per = 3,
     .forest_danger = 0.3, .hit_loss = 3, .stun_secs = 1, .letter_slow = 0.85,
     .combo_step = 0.25, .combo_max = 3, .combo_secs = 4, .volume = 0.5,
-    .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1, .fast_mult = 1.8, .armor_mult = 0.55,
+    .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1, .fast_mult = 1.6, .armor_mult = 0.6,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -469,6 +470,7 @@ static void save(void) {
     fprintf(f, "dish %d\n", st.recipe);
     for (int i = 1; i < 4; i++) fprintf(f, "best %d %.1f %d\n", i, st.best_wpm[i], st.best_streak[i]);
     fprintf(f, "bestwave %d\n", st.best_wave);
+    fprintf(f, "font %d\n", font_px);
     if (fclose(f) == 0) rename(tmp, save_path);
 }
 
@@ -509,6 +511,7 @@ static void load(void) {
         L("scared", st.scared) = (long)v; L("trips", st.trips) = (long)v; L("typos", st.typos) = (long)v;
         L("time", st.time) = v;
         L("bestwave", st.best_wave) = (int)v;
+        L("font", font_px) = (int)v;
         L("dish", st.recipe) = v >= 0 && v < NRECIPES ? (int)v : 0;
 #undef L
     }
@@ -1090,7 +1093,7 @@ static void forest_tick(double dt) {
     if (trip.to_spawn && gclock >= trip.spawn_next) {
         forest_spawn();
         trip.to_spawn--;
-        trip.spawn_next = gclock + fmax(0.8, 2.6 - 0.15 * trip.wave) * frand(0.7, 1.3);
+        trip.spawn_next = gclock + fmax(1.6, 4 - 0.2 * trip.wave) * frand(0.7, 1.3);
     }
     if (!trip.to_spawn && !alive) {              // the wave is over
         int bonus = trip.wave;
@@ -1109,7 +1112,7 @@ static void forest_tick(double dt) {
         for (int j = 0; j < MAXTHINGS; j++) {    // no overtaking in a lane
             Thing *u = &trip.things[j];
             if (j == i || !u->on || u->lane != t->lane || u->x > t->x) continue;
-            double end = u->x + (double)strlen(u->word) + 3;
+            double end = u->x + (double)strlen(u->word) + 6;
             if (t->x < end) t->x = end;
         }
         if (t->x <= FENCE_X + 1) {               // it got through
@@ -1429,6 +1432,7 @@ static void cell(int y, int x, int ch, attr_t a) {
     if (y < 0 || y >= H || x < 0 || x >= W || y >= MAXROWS || x >= MAXCOLS) return;
     grid[y][x].ch = ch;
     grid[y][x].a = a;
+    grid[y][x].dx = draw_dx;
 }
 static void put(int y, int x, const char *s, attr_t a) {      // ASCII
     for (; *s; s++, x++) cell(y, x, (unsigned char)*s, a);
@@ -1696,6 +1700,7 @@ static void draw_piano(void) {
 
 // a thing on a trip: its word on top (what you type), a box under it;
 // a rare one: its word in its colour, stars in the box
+static int rare_pair(int r) { return r == LEGEND ? B_CORN : r == EPIC ? B_GOLEM : B_SUNK; }
 static attr_t rare_attr(int r) {
     return r == LEGEND ? COLOR_PAIR(C_SUN) | A_BOLD : r == EPIC ? COLOR_PAIR(C_GOLEM) | A_BOLD : COLOR_PAIR(C_WATER) | A_BOLD;
 }
@@ -1735,39 +1740,51 @@ static void draw_trip(void) {
         for (int k = 0; k < 3; k++) {
             int y = lane_y(k);
             hline_u(y + 3, FENCE_X, W - FENCE_X - 1, "─", DIM);
-            // the speaker: its reload word on top, a grey box, its charge
+            // the speaker: a box with its reload word inside, and its charge under it
             int empty = trip.spk[k].ammo <= 0, full = trip.spk[k].ammo >= (int)cfg.speaker_ammo;
-            if (!full) word_at(y, 2, trip.spk[k].word, empty ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_WATER) | A_BOLD);
-            fill_box(y + 1, 2, 8, 2, empty ? B_BEAST_BAD : B_SUNK, empty ? "empty" : "speaker");
+            int sp = empty ? B_BEAST_BAD : B_SUNK;
+            fill_box(y, 1, 10, 3, sp, empty ? "empty!" : "speaker");
+            if (full) put(y + 1, 3, "ready", COLOR_PAIR(sp) | A_DIM);
+            else {
+                const char *w = trip.spk[k].word;
+                int mine = blen && !strncmp(w, buf, (size_t)blen) ? blen : 0, n = (int)strlen(w);
+                for (int c = 0; c < n; c++) {
+                    char ch[2] = {w[c], 0};
+                    put(y + 1, 1 + (10 - n) / 2 + c, ch, c < mine ? COLOR_PAIR(B_HIT) | A_BOLD : COLOR_PAIR(sp) | A_BOLD);
+                }
+            }
             for (int a = 0; a < (int)cfg.speaker_ammo; a++)
-                putu(y + 2, 3 + a, a < trip.spk[k].ammo ? "■" : "·", COLOR_PAIR(empty ? B_BEAST_BAD : B_SUNK) | A_BOLD);
+                putu(y + 2, 3 + a, a < trip.spk[k].ammo ? "■" : "·", COLOR_PAIR(sp) | A_BOLD);
             if (gclock - trip.spk[k].shot_at < 0.18)      // the sound wave
-                for (int x = 11; x < (int)trip.spk[k].shot_x; x += 2) putu(y + 1, x, ")", COLOR_PAIR(C_WATER) | A_BOLD);
-            putu(y + 1, FENCE_X, "┊", hurt ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
-            putu(y + 2, FENCE_X, "┊", hurt ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+                for (int x = 12; x < (int)trip.spk[k].shot_x; x += 2) putu(y + 1, x, ")", COLOR_PAIR(C_WATER) | A_BOLD);
+            for (int r = 0; r < 3; r++) putu(y + r, FENCE_X, "┊", hurt ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
         }
+        // an animal: a box 3 rows high, its word inside on the middle row.
+        // Typed letters: green; done by a speaker: blue. It moves smoothly (dx).
         for (int i = 0; i < MAXTHINGS; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
-            int x = (int)lround(t->x), y = (int)t->y, n = (int)strlen(t->word);
+            int x = (int)floor(t->x), y = (int)t->y, n = (int)strlen(t->word);
+            draw_dx = (float)(t->x - x);
             int pair = t->kind == K_ARMOR && t->armor ? B_ROCK : t->kind == K_FAST ? B_BAT : B_BEAST;
-            fill_box(y + 1, x, n + 2, 2, pair, NULL);
-            if (t->rare) putu(y + 1, x + (n + 2 - (t->rare == LEGEND ? 3 : t->rare == EPIC ? 2 : 1)) / 2, rare_stars(t->rare), COLOR_PAIR(pair) | A_BOLD);
-            if (t->kind == K_ARMOR && t->armor) { put(y + 1, x, "[", COLOR_PAIR(pair) | A_BOLD); put(y + 1, x + n + 1, "]", COLOR_PAIR(pair) | A_BOLD); }
-            if (t->kind == K_FAST) put(y + 2, x + n + 2, "<<", COLOR_PAIR(C_BAT) | A_BOLD);
-            // the word: typed letters green, the ones the speakers did blue
+            fill_box(y, x, n + 4, 3, pair, NULL);
+            if (t->rare) {
+                char lab[64];                     // stars, and the name if it fits
+                int ns = t->rare == LEGEND ? 3 : t->rare == EPIC ? 2 : 1;
+                if (ns + 1 + (int)strlen(rare_name(t->rare)) <= n + 2) snprintf(lab, sizeof lab, "%s %s", rare_stars(t->rare), rare_name(t->rare));
+                else snprintf(lab, sizeof lab, "%s", rare_stars(t->rare));
+                fill_box(y, x, n + 4, 1, rare_pair(t->rare), NULL);
+                putu(y, x + 1, lab, COLOR_PAIR(rare_pair(t->rare)) | A_BOLD);
+            }
+            if (t->kind == K_ARMOR && t->armor) { put(y + 1, x, "[", COLOR_PAIR(pair) | A_BOLD); put(y + 1, x + n + 3, "]", COLOR_PAIR(pair) | A_BOLD); }
             int got = blen && blen <= need(t) && !strncmp(t->word, buf, (size_t)blen) ? blen : 0;
-            attr_t base = t->rare ? rare_attr(t->rare) : A_BOLD;
             for (int c = 0; c < n; c++) {
                 char ch[2] = {t->word[c], 0};
-                attr_t a = c < got ? COLOR_PAIR(C_TYPED) | A_BOLD | A_UNDERLINE : c >= n - t->tail ? COLOR_PAIR(C_WATER) | A_BOLD | A_DIM : base;
-                put(y, x + 1 + c, ch, a);
+                attr_t a = c < got ? COLOR_PAIR(B_HIT) | A_BOLD : c >= n - t->tail ? COLOR_PAIR(B_SUNK) | A_BOLD : COLOR_PAIR(pair) | A_BOLD;
+                put(y + 1, x + 2 + c, ch, a);
             }
-            if (got) {
-                attr_t a = COLOR_PAIR(B_HIT) | A_BOLD;
-                for (int c = 0; c < got; c++) { cell(y + 1, x + 1 + c, ' ', a); cell(y + 2, x + 1 + c, ' ', a); }
-            }
-            if (t->tail) for (int c = n - t->tail; c < n; c++) { cell(y + 2, x + 1 + c, ' ', COLOR_PAIR(B_SUNK)); }
+            if (t->kind == K_FAST) put(y + 1, x + n + 4, "<<", COLOR_PAIR(C_BAT) | A_BOLD);
+            draw_dx = 0;
         }
         if (trip.prep_until && !trip.finished) {
             char p[64];
@@ -1866,6 +1883,42 @@ static Font load_font(const char *name, int px) {
     return GetFontDefault();
 }
 
+static void set_font(int px) {                    // load the fonts at px, and size the cells to them
+    if (font.texture.id && font.texture.id != GetFontDefault().texture.id) UnloadFont(font);
+    if (font_bold.texture.id && font_bold.texture.id != GetFontDefault().texture.id) UnloadFont(font_bold);
+    font_px = px;
+    font = load_font("DejaVuSansMono.ttf", font_px);
+    font_bold = load_font("DejaVuSansMono-Bold.ttf", font_px);
+    Vector2 m = MeasureTextEx(font, "M", font_px, 0);
+    cell_w = m.x > 1 ? m.x : font_px * 0.6f;
+    cell_h = font_px * 1.2f;
+}
+
+// the window: 100 x 30 cells if the screen has room, at least 90 x 27
+static int fit_window(int grow) {
+    int mon = GetCurrentMonitor(), mw = GetMonitorWidth(mon), mh = GetMonitorHeight(mon) - 80;
+    if (mw <= 0 || mh <= 0) { mw = 100000; mh = 100000; }
+    if (90 * cell_w > mw || 27 * cell_h > mh) return 0;
+    SetWindowMinSize((int)(90 * cell_w), (int)(27 * cell_h));
+    int ww = (int)(100 * cell_w), wh = (int)(30 * cell_h);
+    if (!grow && GetScreenWidth() > ww) ww = GetScreenWidth();
+    if (ww > mw) ww = mw;
+    if (wh > mh) wh = mh;
+    if (ww < (int)(90 * cell_w)) ww = (int)(90 * cell_w);
+    if (wh < (int)(27 * cell_h)) wh = (int)(27 * cell_h);
+    SetWindowSize(ww, wh);
+    return 1;
+}
+
+static void say(const char *fmt, ...);
+static void zoom(int d) {                         // ctrl + / ctrl -: bigger or smaller text
+    int old = font_px, px = font_px + d;
+    if (px < 14 || px > 40) return;
+    set_font(px);
+    if (!fit_window(1)) { set_font(old); fit_window(1); say("the text can't get bigger on this screen"); return; }
+    say("text size %d  (ctrl + / ctrl -)", font_px);
+}
+
 static void screen_size(void) {
     W = (int)(GetScreenWidth() / cell_w);
     H = (int)(GetScreenHeight() / cell_h);
@@ -1881,13 +1934,10 @@ static void screen_open(void) {
     InitWindow(1100, 660, "cloudfarm");
     SetExitKey(KEY_NULL);                          // esc is for the game
     SetTargetFPS(60);
-    font = load_font("DejaVuSansMono.ttf", font_px);
-    font_bold = load_font("DejaVuSansMono-Bold.ttf", font_px);
-    Vector2 m = MeasureTextEx(font, "M", font_px, 0);
-    cell_w = m.x > 1 ? m.x : font_px * 0.6f;
-    cell_h = font_px * 1.2f;
-    SetWindowSize((int)(100 * cell_w), (int)(30 * cell_h));   // 100 x 30 cells
-    SetWindowMinSize((int)(90 * cell_w), (int)(27 * cell_h));
+    if (font_px < 14) font_px = 14;
+    if (font_px > 40) font_px = 40;
+    set_font(font_px);
+    while (!fit_window(1) && font_px > 14) set_font(font_px - 2);   // too big for this screen: smaller
     // colours: text-only pairs (fg on the screen), and boxes (fg on bg)
     Color none = SCREEN_BG;
     set_pair(0, TEXT_FG, none, 0);
@@ -1939,6 +1989,8 @@ static void read_keys(void) {
     if (pressed(KEY_ENTER) || pressed(KEY_KP_ENTER)) key('\n');
     if (ctrl && (pressed(KEY_W) || pressed(KEY_U))) key(23);
     if (ctrl && pressed(KEY_C)) quit = 1;
+    if (ctrl && (pressed(KEY_EQUAL) || pressed(KEY_KP_ADD))) zoom(2);
+    if (ctrl && (pressed(KEY_MINUS) || pressed(KEY_KP_SUBTRACT))) zoom(-2);
 }
 
 static void screen_paint(void) {
@@ -1953,7 +2005,7 @@ static void screen_paint(void) {
             if (c->a & A_REVERSE) { Color t = fg; fg = has_bg ? bg : SCREEN_BG; bg = t; has_bg = 1; }
             if (c->a & A_DIM) fg.a = 130;
             if ((c->a & A_BOLD) && !has_bg) { fg.r = (unsigned char)(fg.r + (255 - fg.r) / 5); fg.g = (unsigned char)(fg.g + (255 - fg.g) / 5); fg.b = (unsigned char)(fg.b + (255 - fg.b) / 5); }
-            float px = x * cell_w, py = y * cell_h;
+            float px = (x + c->dx) * cell_w, py = y * cell_h;
             float x0 = floorf(px), y0 = floorf(py), x1 = floorf(px + cell_w), y1 = floorf(py + cell_h);
             Rectangle r = {x0, y0, x1 - x0, y1 - y0};   // edge to edge: no gaps, no overlaps
             if (has_bg) DrawRectangleRec(r, bg);
