@@ -289,6 +289,7 @@ static struct {
     int best_streak[4];
     int best_wave;                // the forest
     double pace;                  // the forest: the pace you held last time
+    unsigned char known[256];     // animals you have caught (by their place in ANIMALS): the start of a bestiary
 } st;
 
 typedef struct { double grown; double need; int ripe; } Stalk;
@@ -500,6 +501,7 @@ static void save(void) {
     for (int i = 1; i < 4; i++) fprintf(f, "best %d %.1f %d\n", i, st.best_wpm[i], st.best_streak[i]);
     fprintf(f, "bestwave %d\n", st.best_wave);
     fprintf(f, "pace %.3f\n", st.pace);
+    for (int i = 0; i < NANIMALS && i < 256; i++) if (st.known[i]) fprintf(f, "known %s\n", ANIMALS[i]);
     fprintf(f, "font %d\n", font_px);
     if (fclose(f) == 0) rename(tmp, save_path);
 }
@@ -514,6 +516,10 @@ static void load(void) {
         if (sscanf(line, "item %63s %d %d", k, &p, &n) == 3) {
             for (int i = 0; i < NITEMS; i++)
                 if (!strcmp(k, items[i].name)) { items[i].has_plan = p != 0; items[i].n = n < 0 ? 0 : n > items[i].max ? items[i].max : n; }
+            continue;
+        }
+        if (sscanf(line, "known %63s", k) == 1) {
+            for (int i = 0; i < NANIMALS && i < 256; i++) if (!strcmp(k, ANIMALS[i])) st.known[i] = 1;
             continue;
         }
         double bw;
@@ -1086,6 +1092,33 @@ static void pace_after_catch(const Thing *t) {
     forest_pace(1 + cfg.pace_gain * (left - cfg.pace_target));
 }
 
+static int animal_index(const char *w) {
+    for (int i = 0; i < NANIMALS && i < 256; i++) if (!strcmp(w, ANIMALS[i])) return i;
+    return -1;
+}
+static int known_count(void) { int n = 0; for (int i = 0; i < NANIMALS && i < 256; i++) n += st.known[i]; return n; }
+static void shuffle_fix_one(Thing *t) {           // put the next letter of a mixed-up one in its place
+    int k = t->fixed, n = (int)strlen(t->word);
+    if (k >= n) return;
+    for (int j = k; j < n; j++) if (t->shown[j] == t->word[k]) { char c = t->shown[k]; t->shown[k] = t->shown[j]; t->shown[j] = c; break; }
+    t->fixed++;
+}
+
+// tab: a hint for an acorn, the nearest mixed-up one gets its next letter in place
+static void forest_hint(void) {
+    Thing *near = NULL;
+    for (int i = 0; i < MAXTHINGS; i++) {
+        Thing *t = &trip.things[i];
+        if (t->on && t->kind == K_SHUFFLE && strcmp(t->shown, t->word) && (!near || t->x < near->x)) near = t;
+    }
+    if (!near) return;
+    if (trip.acorns < 1) { pop("a hint costs an acorn", near->x, near->y, -1); return; }
+    trip.acorns--;
+    shuffle_fix_one(near);
+    while (near->fixed < (int)strlen(near->word) && near->shown[near->fixed] == near->word[near->fixed]) near->fixed++;
+    play(S_KEY, 0.8);
+}
+
 // an animal is done: armour comes off first, then it's caught, and you get acorns
 static void forest_catch(Thing *t) {
     if (t->armor) {
@@ -1095,6 +1128,8 @@ static void forest_catch(Thing *t) {
         return;
     }
     trip.acorns += t->kind == K_ARMOR || t->kind == K_SHUFFLE ? 2 : 1;
+    int ai = animal_index(t->word);
+    if (ai >= 0 && !st.known[ai]) { st.known[ai] = 1; pop("new animal!", t->x, t->y + 3, RARE); }
     loot_bonus = t->kind == K_SHUFFLE ? 1.5 : 1;
     loot(t->word, t->rare, t->x, t->y);
     loot_bonus = 1;
@@ -1110,10 +1145,15 @@ static void forest_spawn(void) {
     double mix_p = n >= 3 ? fmin(0.06 * (n - 1), 0.2) : 0;
     int kind = r < armor_p ? K_ARMOR : (r -= armor_p) < fast_p ? K_FAST : (r -= fast_p) < mix_p ? K_SHUFFLE : K_PLAIN;
     const char *w = NULL;
-    for (int tries = 0; tries < 60; tries++) {   // a fast one is short, a mixed-up one long; none twice on screen
+    if (kind == K_SHUFFLE) {                      // mixed up: only one you have caught before, 5 letters or more
+        int nk = 0;
+        for (int i = 0; i < NANIMALS && i < 256; i++) nk += st.known[i] && strlen(ANIMALS[i]) >= 5;
+        if (nk < 3) kind = K_PLAIN;
+    }
+    for (int tries = 0; tries < 200; tries++) {  // a fast one is short, a mixed-up one long and known; none twice on screen
         w = ANIMALS[rand() % NANIMALS];
         if (kind == K_FAST && strlen(w) > 5) continue;
-        if (kind == K_SHUFFLE && strlen(w) < 5) continue;
+        if (kind == K_SHUFFLE && (strlen(w) < 5 || animal_index(w) < 0 || !st.known[animal_index(w)])) continue;
         if (kind == K_ARMOR) w = BEASTS[rand() % NBEASTS];
         int dup = 0;
         for (int j = 0; j < MAXTHINGS; j++) if (trip.things[j].on && !strcmp(trip.things[j].word, w)) dup = 1;
@@ -1227,6 +1267,14 @@ static void forest_tick(double dt) {
             continue;
         }
         if (t->x <= FENCE_X + 1) {               // it got through
+            if (t->kind == K_SHUFFLE && !has_tower(t->lane, TW_TRAP)) {   // a puzzle, not a threat: it just runs off
+                t->on = 0;
+                if (started(t)) clear_buf();
+                char p[48];
+                snprintf(p, sizeof p, "it ran off: %s", t->word);
+                pop(p, FENCE_X + 2, t->y, -1);
+                continue;
+            }
             if (has_tower(t->lane, TW_TRAP)) {    // the trap gets it
                 tower_gone(t->lane, TW_TRAP);
                 if (started(t)) clear_buf();
@@ -1653,6 +1701,7 @@ static void key(int ch) {
     if (ch == 127 || ch == 8) { if (blen) buf[--blen] = '\0'; return; }
     if (ch == 23 || ch == 21) { clear_buf(); return; }
     if (ch == '\n' || ch == '\r') { if (blen) complete(); else if (at_home()) typing = 0; return; }
+    if (ch == 9) { if (trip.place == PLACE_FOREST && !trip.finished) forest_hint(); return; }
     if (ch < 32 || ch > 126 || blen >= WLEN + 6) return;
     ch = tolower(ch);
     if (ch == ' ' && blen == 0) return;
@@ -2169,6 +2218,8 @@ static void draw_trip(void) {
             snprintf(s, sizeof s, "you held %d waves%s (best %d)   best run %d in a row", waves_held(),
                      trip.record & 2 ? "  new record!" : "", st.best_wave, trip.best_streak);
             put(H / 2 + 3, W / 2 - (int)strlen(s) / 2, s, DIM);
+            snprintf(s, sizeof s, "animals you know: %d of %d", known_count(), NANIMALS);
+            put(H / 2 + 4, W / 2 - (int)strlen(s) / 2, s, DIM);
         }
     }
 }
@@ -2181,7 +2232,7 @@ static void draw(void) {
     const char *hint = typing ? "type a command  ·  enter / esc: back to walking"
                               : "a d: walk  ·  space: jump  ·  s: down  ·  1 2 3: recipe  ·  e: cook  ·  enter: a command";
     if (piano.on) { draw_piano(); hint = "the piano"; }
-    else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  a tower: mud 2  ·  esc: home"
+    else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  a tower: mud 2  ·  tab: a hint (1 acorn)  ·  esc"
                                                                              : trip.place == PLACE_SWAMP ? "type a bright pad: hop  ·  reed on the far bank  ·  shore: home  ·  esc"
                                                                              : "type the words  ·  esc: go home"; }
     else if (in_temple) { draw_temple(); hint = "type a name  ·  esc: go home"; }
@@ -2324,6 +2375,7 @@ static void read_keys(void) {
     int c;
     while ((c = GetCharPressed()) != 0) if (c >= 32 && c < 127 && !ctrl) key(c);
     if (pressed(KEY_ESCAPE)) key(27);
+    if (pressed(KEY_TAB)) key(9);
     if (pressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) key(127);
     if (pressed(KEY_ENTER) || pressed(KEY_KP_ENTER)) key('\n');
     if (ctrl && (pressed(KEY_W) || pressed(KEY_U))) key(23);
