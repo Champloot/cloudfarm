@@ -8,7 +8,7 @@ CFLAGS  += -std=c11 -Wall -Wextra
 RAYLIB_CFLAGS ?= $(shell pkg-config --cflags raylib 2>/dev/null)
 RAYLIB_LIBS   ?= $(shell pkg-config --libs raylib 2>/dev/null || echo -lraylib -lGL -lm -lpthread -ldl -lrt -lX11)
 
-cloudfarm: src/cloudfarm.c src/puzzle.c src/words.h
+cloudfarm: src/cloudfarm.c src/puzzle.c src/chain.c src/words.h
 	$(CC) $(CFLAGS) $(RAYLIB_CFLAGS) -o $@ src/cloudfarm.c $(RAYLIB_LIBS) -lm
 
 clean:

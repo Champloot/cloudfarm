@@ -427,10 +427,14 @@ static double cook_time(double secs) { return secs * pow(cfg.fire_mult, items[FI
 static int golem_cap(void) { return (int)(cfg.golem_batch + cfg.backpack_add * items[BACKPACK].n); }
 static double soil(void) { return 1 + bless[SOIL].step * bless[SOIL].n; }
 static int puzzle_stars[32];          // puzzles: your best stars for each, saved
+static int chain_done[32];            // chain levels solved, saved
+static int ch_on(void);
+static void ch_open(void);
+static void ch_key(int ch);
 static int pz_on(void);
 static void pz_open(void);
 static void pz_key(int ch);
-static int at_home(void) { return !trip.place && !in_temple && !piano.on && !pz_on(); }
+static int at_home(void) { return !trip.place && !in_temple && !piano.on && !pz_on() && !ch_on(); }
 
 // ---------------------------------------------------------------- sound
 //
@@ -507,6 +511,7 @@ static void save(void) {
     fprintf(f, "bestwave %d\n", st.best_wave);
     fprintf(f, "pace %.3f\n", st.pace);
     for (int i = 0; i < 32; i++) if (puzzle_stars[i]) fprintf(f, "puzzle %d %d\n", i, puzzle_stars[i]);
+    for (int i = 0; i < 32; i++) if (chain_done[i]) fprintf(f, "chain %d\n", i);
     for (int i = 0; i < NANIMALS && i < 256; i++) if (st.known[i]) fprintf(f, "known %s\n", ANIMALS[i]);
     fprintf(f, "font %d\n", font_px);
     if (fclose(f) == 0) rename(tmp, save_path);
@@ -525,6 +530,7 @@ static void load(void) {
             continue;
         }
         if (sscanf(line, "puzzle %d %d", &p, &n) == 2) { if (p >= 0 && p < 32) puzzle_stars[p] = n; continue; }
+        if (sscanf(line, "chain %d", &p) == 1) { if (p >= 0 && p < 32) chain_done[p] = 1; continue; }
         if (sscanf(line, "known %63s", k) == 1) {
             for (int i = 0; i < NANIMALS && i < 256; i++) if (!strcmp(k, ANIMALS[i])) st.known[i] = 1;
             continue;
@@ -1517,10 +1523,10 @@ static void trip_tick(double dt) {
 // temple, the names of plans and blessings; on trips, the words of the place.
 
 enum { T_CMD, T_TRIP, T_SWAMP, T_PRAY_PLAN, T_PRAY_BLESS, T_PRAY_RECIPE, T_TOWER };
-enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PUZZLE, C_PIANO, C_ITEM };
+enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PUZZLE, C_CHAIN, C_PIANO, C_ITEM };
 typedef int (*TargetFn)(const char *s, int kind, int idx, void *ctx);
 
-static const char *const CMDS[] = {"temple", "mine", "forest", "swamp", "puzzle", "piano"};
+static const char *const CMDS[] = {"temple", "mine", "forest", "swamp", "puzzle", "chain", "piano"};
 
 static int buildable(int i) { return items[i].has_plan && items[i].n < items[i].max; }
 static int plan_visible(int i) {                 // a perch once you have an owl, a backpack once a golem
@@ -1565,8 +1571,8 @@ static int each_target(TargetFn f, void *ctx) {
             if (!recipes[i].has && f(recipes[i].name, T_PRAY_RECIPE, i, ctx)) return 1;
         return 0;
     }
-    for (int i = 0; i < 5; i++) if (f(CMDS[i], T_CMD, i, ctx)) return 1;
-    if (items[PIANO].n && f(CMDS[5], T_CMD, C_PIANO, ctx)) return 1;
+    for (int i = 0; i < 6; i++) if (f(CMDS[i], T_CMD, i, ctx)) return 1;
+    if (items[PIANO].n && f(CMDS[6], T_CMD, C_PIANO, ctx)) return 1;
     for (int i = 0; i < NITEMS; i++)
         if (buildable(i) && f(items[i].name, T_CMD, C_ITEM + i, ctx)) return 1;
     return 0;
@@ -1678,6 +1684,7 @@ static void complete(void) {
         else if (h.idx == C_FOREST) trip_start(PLACE_FOREST);
         else if (h.idx == C_SWAMP) trip_start(PLACE_SWAMP);
         else if (h.idx == C_PUZZLE) pz_open();
+        else if (h.idx == C_CHAIN) ch_open();
         else if (h.idx == C_PIANO) { piano.on = 1; piano.next_note = gclock + 0.5; memset(piano.notes, 0, sizeof piano.notes); }
         else build(h.idx - C_ITEM);
         typing = 0;
@@ -1688,6 +1695,7 @@ static void complete(void) {
 
 static void key(int ch) {
     if (pz_on()) { pz_key(ch); return; }
+    if (ch_on()) { ch_key(ch); return; }
     if (piano.on) {
         if (ch == 27) { piano.on = 0; say("you played %d notes: music for %.0fs", piano.hits, piano.music); piano.hits = piano.misses = 0; }
         else if (ch >= 'a' && ch <= 'z') piano_key(ch);
@@ -1940,8 +1948,8 @@ static void shop_lines(void) {
         x += len;
     }
     x = 1;
-    for (int i = 0; i < 6; i++) {
-        if (i == 5 && !items[PIANO].n) break;
+    for (int i = 0; i < 7; i++) {
+        if (i == 6 && !items[PIANO].n) break;
         word_at(g + 2, x, CMDS[i], i == 0 ? COLOR_PAIR(C_OWL) | A_BOLD : DIM);
         x += (int)strlen(CMDS[i]) + 3;
     }
@@ -2236,6 +2244,7 @@ static void draw_trip(void) {
 }
 
 #include "puzzle.c"
+#include "chain.c"
 
 static void draw(void) {
     memset(grid, 0, sizeof grid);
@@ -2245,6 +2254,7 @@ static void draw(void) {
     const char *hint = typing ? "type a command  ·  enter / esc: back to walking"
                               : "a d: walk  ·  space: jump  ·  s: down  ·  1 2 3: recipe  ·  e: cook  ·  enter: a command";
     if (pz_on()) { draw_puzzle(); hint = "type words and spells  ·  go: end your turn  ·  esc: home"; }
+    else if (ch_on()) { draw_chain(); hint = "type an animal: out of the chain  ·  three of a colour pop  ·  esc: home"; }
     else if (piano.on) { draw_piano(); hint = "the piano"; }
     else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  a tower: mud 2  ·  tab: a hint (1 acorn)  ·  esc"
                                                                              : trip.place == PLACE_SWAMP ? "type a bright pad: hop  ·  reed on the far bank  ·  shore: home  ·  esc"
@@ -2488,6 +2498,7 @@ int main(int argc, char **argv) {
         piano_tick(dt);
         trip_tick(dt);
         pz_tick();
+        ch_tick(dt);
         if (at_home()) {                // keys held down: you walk, or the pointer glides
             int keys = !typing;
             int dir = keys ? (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) - (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) : 0;
@@ -2511,7 +2522,7 @@ int main(int argc, char **argv) {
                 if (keys && (pressed(KEY_E) || pressed(KEY_F))) use_key();
             }
         }
-        if (blen && !pz_on() && !any_prefix(buf)) clear_buf();
+        if (blen && !pz_on() && !ch_on() && !any_prefix(buf)) clear_buf();
         draw();
         screen_paint();
         if (gclock - last_save > cfg.autosave_secs) { save(); last_save = gclock; }
