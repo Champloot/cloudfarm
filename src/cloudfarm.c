@@ -95,7 +95,10 @@ static struct {
     double letter_slow;                   // each letter you type of a thing: x its speed
     double combo_step, combo_max, combo_secs;   // each catch in a row: +step to x loot (up to max); a pause this long ends it
     double volume;                        // 0: no sound
-    double lives, wave_prep, speaker_ammo, speaker_every;   // waves: hearts, seconds to get ready; speakers
+    double lives, wave_prep, speaker_ammo, speaker_every;   // waves: hearts, seconds to get ready; (speakers: unused)
+    double acorns_start, wall_cost, trap_cost, mud_cost, wind_cost;   // the forest: acorns you get, what towers cost
+    double wall_secs, mud_mult, wind_every, wind_push;   // a wall holds them this long; mud: x speed; wind: every s, columns back
+    double dark_frac;                     // the far side of the lanes is dark: letters show one by one as they come
     double fast_mult, armor_mult;         // x the speed of a fast one, of an armoured one
     // other
     double goal, autosave_secs, speed;
@@ -120,7 +123,9 @@ static struct {
     .rare_mult = 2, .epic_mult = 3, .legend_mult = 5, .letters_per = 3,
     .forest_danger = 0.3, .hit_loss = 3, .stun_secs = 1, .letter_slow = 0.85,
     .combo_step = 0.25, .combo_max = 3, .combo_secs = 4, .volume = 0.5,
-    .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1, .fast_mult = 1.6, .armor_mult = 0.6,
+    .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1,
+    .acorns_start = 5, .wall_cost = 3, .trap_cost = 4, .mud_cost = 5, .wind_cost = 6,
+    .wall_secs = 6, .mud_mult = 0.55, .wind_every = 5, .wind_push = 12, .dark_frac = 0.4, .fast_mult = 1.6, .armor_mult = 0.6,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -186,7 +191,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -331,10 +336,11 @@ enum { COMMON, RARE, EPIC, LEGEND };
 // have done for you, from the end
 // spelling ones: K_GAPS shows some letters as _, K_SHUFFLE has them mixed up;
 // a speaker helps them instead (shows a letter, puts one in place)
-enum { K_PLAIN, K_FAST, K_ARMOR, K_GAPS, K_SHUFFLE };
+enum { K_PLAIN, K_FAST, K_ARMOR, K_GAPS, K_SHUFFLE };   // (K_GAPS: unused, the dark does it now)
 typedef struct {
     char word[WLEN]; double x, y, born, speed, life, hit_at; int on, owl, rare, beast, lane, kind, armor, tail;
-    unsigned hidden;                  // K_GAPS: letters shown as _
+    unsigned hidden;                  // (unused)
+    char order[WLEN];                 // the order its letters come out of the dark
     int fixed; char shown[WLEN];      // K_SHUFFLE: the first `fixed` letters in place, then shown mixed up
 } Thing;
 static struct {
@@ -354,7 +360,8 @@ static struct {
     // the forest: waves down three lanes, a speaker at the start of each
     int wave, to_spawn, lives, spawned;
     double prep_until, spawn_next;
-    struct { int ammo; char word[12]; double next_shot, shot_at; double shot_x; } spk[3];
+    struct { int type; double hp, next, fired_at; } tw[3][2];   // towers: two places in each lane
+    int acorns;
     // the swamp: you hop over pads to the far bank, take reed, hop back
     int fl, fpad, carry; double fx, fo;       // your lane (-1 the near bank, SW_LANES the far one), pad, x on it
     double lane_v[4], lane_next[4];           // each lane's speed (+ right, - left), next pad
@@ -949,7 +956,7 @@ static const char *trip_word(void) {
 // Things are boxes with their word above: 3 rows (word, box, box), so the
 // field is cut into cells (the mine) or lanes (the forest) 4 rows high.
 #define TRIP_TOP 3
-#define FENCE_X 12                    // the forest: the speakers stand left of it
+#define FENCE_X 21                    // the forest: your towers stand left of it, two a lane
 #define CELL_W 16
 #define CELL_H 4
 static int trip_rows(void) { return (H - 5 - TRIP_TOP) / CELL_H; }
@@ -981,8 +988,6 @@ static int word_loot(const char *w, int rare) {
 
 // the swamp: a word shows a bit longer the longer it is, then sinks
 
-static void speaker_word(int k);
-
 static void swamp_start(void);
 static void trip_start(int place) {
     memset(&trip, 0, sizeof trip);
@@ -998,7 +1003,7 @@ static void trip_start(int place) {
         trip.until = 1e18;
         trip.lives = (int)cfg.lives;
         trip.prep_until = gclock + cfg.wave_prep + 2;
-        for (int k = 0; k < 3; k++) speaker_word(k);
+        trip.acorns = (int)cfg.acorns_start;
     }
 }
 
@@ -1019,37 +1024,39 @@ static void trip_end(void) {
 // ---------------------------------------------------------------- the forest
 //
 // Waves of animals come down three lanes at you. A fast one is short and
-// quick; an armoured one is slow, and you type it twice. A speaker at the
-// start of each lane shoots once a second at the nearest animal: a letter
-// from the end is done for you. Speakers run out; a word (reload, reboot ...)
-// fills them, every one with that word at once.
+// quick; an armoured one is slow, and you type it twice; a mixed-up one has
+// its letters shuffled. The far side is dark: letters show one by one as
+// an animal comes out of it. Catches give acorns; with acorns you put
+// towers in the lanes: type its name and the lane, "mud 2".
+//   wall  holds them back a while      mud   the lane goes slow
+//   wind  blows the front one back     trap  catches the first one through
 
-static const char *const RELOADS[] = {"reload", "reboot", "refill", "rearm", "reset", "rewind", "restart", "recharge"};
-#define NRELOADS ((int)(sizeof RELOADS / sizeof *RELOADS))
 static void clear_buf(void);
 static void loot(const char *w, int rare, double x, double y);
 
+enum { TW_NONE, TW_WALL, TW_TRAP, TW_MUD, TW_WIND, NTOWERS };
+static const char *const TOWER_NAME[NTOWERS] = {"", "wall", "trap", "mud", "wind"};
+static double tower_cost(int t) { return t == TW_WALL ? cfg.wall_cost : t == TW_TRAP ? cfg.trap_cost : t == TW_MUD ? cfg.mud_cost : cfg.wind_cost; }
+#define TOWER_W 9
 static int lane_y(int k) { return TRIP_TOP + 3 + k * 6; }
 static int need(const Thing *t) { return (int)strlen(t->word) - t->tail; }   // letters left to type
 static int started(const Thing *t) { return blen && blen <= need(t) && !strncmp(t->word, buf, (size_t)blen); }
-static int spelling_left(const Thing *t) {        // a spelling one that still needs help
-    return (t->kind == K_GAPS && t->hidden) || (t->kind == K_SHUFFLE && t->fixed < (int)strlen(t->word) && strcmp(t->shown, t->word));
+static int has_tower(int k, int type) { return trip.tw[k][0].type == type || trip.tw[k][1].type == type; }
+static int dark_x(void) { return (int)(W - (W - FENCE_X) * cfg.dark_frac); }
+static int letters_seen(const Thing *t) {          // out of the dark: how many letters show
+    int n = (int)strlen(t->word);
+    if (cfg.dark_frac <= 0) return n;
+    double full_x = dark_x() - (W - FENCE_X) * 0.12;          // all of it shows a little after it leaves the dark
+    double k = (W - 1 - t->x) / fmax(1, W - 1 - full_x);
+    int seen = 1 + (int)floor((n - 1) * k);                   // the first letter from the start
+    return seen < 1 ? 1 : seen > n ? n : seen;
 }
-static void shuffle_fix_one(Thing *t) {           // put the next letter in its place
-    int k = t->fixed, n = (int)strlen(t->word);
-    if (k >= n) return;
-    for (int j = k; j < n; j++) if (t->shown[j] == t->word[k]) { char c = t->shown[k]; t->shown[k] = t->shown[j]; t->shown[j] = c; break; }
-    t->fixed++;
+static int letter_shows(const Thing *t, int c) {
+    int seen = letters_seen(t);
+    for (int i = 0; i < seen; i++) if (t->order[i] == c) return 1;
+    return 0;
 }
-static double loot_bonus = 1;                     // x the next loot (a spelling one is worth more)
-
-static void speaker_word(int k) {                 // often the same as another one: one word, two speakers
-    int other = rand() % 3;
-    const char *w = other != k && trip.spk[other].word[0] && frand(0, 1) < 0.35 ? trip.spk[other].word : RELOADS[rand() % NRELOADS];
-    char tmp[12];
-    snprintf(tmp, sizeof tmp, "%s", w);
-    memcpy(trip.spk[k].word, tmp, sizeof tmp);
-}
+static double loot_bonus = 1;                     // x the next loot (a mixed-up one is worth more)
 
 static void pop(const char *text, double x, double y, int rare) {
     int k = trip.npop++ % 8;
@@ -1057,16 +1064,16 @@ static void pop(const char *text, double x, double y, int rare) {
     trip.pops[k].x = x; trip.pops[k].y = y; trip.pops[k].at = gclock; trip.pops[k].rare = rare;
 }
 
-// an animal is done: armour comes off first, then it's caught
+// an animal is done: armour comes off first, then it's caught, and you get acorns
 static void forest_catch(Thing *t) {
     if (t->armor) {
         t->armor = 0;
-        t->tail = 0;
         pop("armour off!", t->x, t->y, EPIC);
         play(S_CATCH, 0.7);
         return;
     }
-    loot_bonus = t->kind == K_GAPS || t->kind == K_SHUFFLE ? 1.5 : 1;
+    trip.acorns += t->kind == K_ARMOR || t->kind == K_SHUFFLE ? 2 : 1;
+    loot_bonus = t->kind == K_SHUFFLE ? 1.5 : 1;
     loot(t->word, t->rare, t->x, t->y);
     loot_bonus = 1;
     t->on = 0;
@@ -1078,13 +1085,13 @@ static void forest_spawn(void) {
     if (!t) return;
     int n = trip.wave;
     double r = frand(0, 1), armor_p = n >= 2 ? fmin(0.1 * n, 0.35) : 0, fast_p = fmin(0.1 + 0.06 * n, 0.3);
-    double gaps_p = n >= 2 ? fmin(0.08 * n, 0.22) : 0, mix_p = n >= 3 ? fmin(0.06 * (n - 1), 0.18) : 0;
-    int kind = r < armor_p ? K_ARMOR : (r -= armor_p) < fast_p ? K_FAST : (r -= fast_p) < gaps_p ? K_GAPS : (r -= gaps_p) < mix_p ? K_SHUFFLE : K_PLAIN;
+    double mix_p = n >= 3 ? fmin(0.06 * (n - 1), 0.2) : 0;
+    int kind = r < armor_p ? K_ARMOR : (r -= armor_p) < fast_p ? K_FAST : (r -= fast_p) < mix_p ? K_SHUFFLE : K_PLAIN;
     const char *w = NULL;
-    for (int tries = 0; tries < 60; tries++) {   // a fast one is short, a spelling one long; none twice on screen
+    for (int tries = 0; tries < 60; tries++) {   // a fast one is short, a mixed-up one long; none twice on screen
         w = ANIMALS[rand() % NANIMALS];
         if (kind == K_FAST && strlen(w) > 5) continue;
-        if ((kind == K_GAPS || kind == K_SHUFFLE) && strlen(w) < 5) continue;
+        if (kind == K_SHUFFLE && strlen(w) < 5) continue;
         if (kind == K_ARMOR) w = BEASTS[rand() % NBEASTS];
         int dup = 0;
         for (int j = 0; j < MAXTHINGS; j++) if (trip.things[j].on && !strcmp(trip.things[j].word, w)) dup = 1;
@@ -1101,19 +1108,35 @@ static void forest_spawn(void) {
     t->born = gclock;
     t->rare = roll_rare();
     t->speed = frand(cfg.forest_slow, cfg.forest_fast) * (1 + 0.06 * (n - 1))
-             * (kind == K_FAST ? cfg.fast_mult : kind == K_ARMOR ? cfg.armor_mult : kind == K_GAPS || kind == K_SHUFFLE ? 0.8 : 1);
+             * (kind == K_FAST ? cfg.fast_mult : kind == K_ARMOR ? cfg.armor_mult : kind == K_SHUFFLE ? 0.8 : 1);
     int len = (int)strlen(t->word);
-    if (kind == K_GAPS) {                         // hide a third of the letters, never the first
-        int want = len / 3 > 0 ? len / 3 : 1;
-        while (__builtin_popcount(t->hidden) < want) t->hidden |= 1u << (1 + rand() % (len - 1));
-    }
+    for (int i = 0; i < len; i++) t->order[i] = (char)i;   // the order its letters show: the first one first
+    for (int i = len - 1; i > 1; i--) { int j = 1 + rand() % i; char c = t->order[i]; t->order[i] = t->order[j]; t->order[j] = c; }
     if (kind == K_SHUFFLE) {                      // the first letter stays, the rest mixed up
-        memcpy(t->shown, t->word, WLEN);     // same size: a plain copy
+        memcpy(t->shown, t->word, WLEN);
         t->fixed = 1;
         for (int tries = 0; tries < 20 && !strcmp(t->shown, t->word); tries++)
             for (int i = len - 1; i > 1; i--) { int j = 1 + rand() % i; char c = t->shown[i]; t->shown[i] = t->shown[j]; t->shown[j] = c; }
     }
     trip.spawned++;
+}
+
+static void tower_build(int type, int k) {        // "mud 2": type and lane
+    double c = tower_cost(type);
+    if (trip.acorns < c) return;
+    for (int s = 0; s < 2; s++)
+        if (!trip.tw[k][s].type) {
+            trip.tw[k][s].type = type;
+            trip.tw[k][s].hp = cfg.wall_secs;
+            trip.tw[k][s].next = gclock + cfg.wind_every;
+            trip.acorns -= (int)c;
+            play(S_CATCH, 1.2);
+            return;
+        }
+}
+
+static void tower_gone(int k, int type) {
+    for (int s = 0; s < 2; s++) if (trip.tw[k][s].type == type) { trip.tw[k][s].type = TW_NONE; return; }
 }
 
 static void forest_tick(double dt) {
@@ -1135,25 +1158,59 @@ static void forest_tick(double dt) {
     }
     if (!trip.to_spawn && !alive) {              // the wave is over
         int bonus = trip.wave;
-        if (trip.place == PLACE_FOREST) { st.wood += bonus; trip.got += bonus; }
-        char s[40];
-        snprintf(s, sizeof s, "wave %d done! +%d wood", trip.wave, bonus);
-        pop(s, W / 2 - 10, H / 2 - 2, LEGEND);
+        st.wood += bonus; trip.got += bonus;
+        trip.acorns += 2;
+        char s[48];
+        snprintf(s, sizeof s, "wave %d done! +%d wood +2 acorns", trip.wave, bonus);
+        pop(s, W / 2 - 14, H / 2 - 2, LEGEND);
         trip.prep_until = gclock + cfg.wave_prep;
         return;
     }
+    // wind: every few seconds the front one in the lane is blown back
+    for (int k = 0; k < 3; k++)
+        for (int s = 0; s < 2; s++) {
+            if (trip.tw[k][s].type != TW_WIND || gclock < trip.tw[k][s].next) continue;
+            Thing *front = NULL;
+            for (int i = 0; i < MAXTHINGS; i++) {
+                Thing *t = &trip.things[i];
+                if (t->on && t->lane == k && t->x < W - 4 && (!front || t->x < front->x)) front = t;
+            }
+            if (!front) continue;
+            front->x = fmin(front->x + cfg.wind_push, W - 2);
+            front->hit_at = gclock;
+            trip.tw[k][s].next = gclock + cfg.wind_every;
+            trip.tw[k][s].fired_at = gclock;
+            play(S_KEY, 0.5);
+        }
     // they come
     for (int i = 0; i < MAXTHINGS; i++) {
         Thing *t = &trip.things[i];
         if (!t->on) continue;
-        t->x -= t->speed * dt;
+        t->x -= t->speed * dt * (has_tower(t->lane, TW_MUD) ? cfg.mud_mult : 1);
         for (int j = 0; j < MAXTHINGS; j++) {    // no overtaking in a lane
             Thing *u = &trip.things[j];
             if (j == i || !u->on || u->lane != t->lane || u->x > t->x) continue;
             double end = u->x + (double)strlen(u->word) + 6;
             if (t->x < end) t->x = end;
         }
+        if (has_tower(t->lane, TW_WALL) && t->x <= FENCE_X + 1) {   // the wall holds it; it wears down
+            t->x = FENCE_X + 1;
+            for (int s = 0; s < 2; s++)
+                if (trip.tw[t->lane][s].type == TW_WALL && (trip.tw[t->lane][s].hp -= dt) <= 0) {
+                    trip.tw[t->lane][s].type = TW_NONE;
+                    pop("the wall broke!", FENCE_X + 2, t->y, -1);
+                }
+            continue;
+        }
         if (t->x <= FENCE_X + 1) {               // it got through
+            if (has_tower(t->lane, TW_TRAP)) {    // the trap gets it
+                tower_gone(t->lane, TW_TRAP);
+                if (started(t)) clear_buf();
+                t->armor = 0;
+                pop("snap! trapped", FENCE_X + 2, t->y, RARE);
+                forest_catch(t);
+                continue;
+            }
             t->on = 0;
             trip.lives--;
             combo_break();
@@ -1163,34 +1220,6 @@ static void forest_tick(double dt) {
             pop("-1 life", FENCE_X + 2, t->y, -1);
             if (trip.lives <= 0) { trip_end(); return; }
         }
-    }
-    // the speakers
-    for (int k = 0; k < 3; k++) {
-        if (!trip.spk[k].word[0]) speaker_word(k);
-        if (trip.spk[k].ammo <= 0 || gclock < trip.spk[k].next_shot) continue;
-        Thing *near = NULL;                       // the nearest one you haven't started: never change a word under your fingers
-        for (int i = 0; i < MAXTHINGS; i++) {
-            Thing *t = &trip.things[i];
-            if (t->on && t->lane == k && t->x < W - 4 && !started(t) && (!near || t->x < near->x)) near = t;
-        }
-        if (!near) continue;
-        trip.spk[k].ammo--;
-        trip.spk[k].next_shot = gclock + cfg.speaker_every;
-        trip.spk[k].shot_at = gclock;
-        trip.spk[k].shot_x = near->x;
-        near->hit_at = gclock;
-        play(S_KEY, 0.6);
-        if (spelling_left(near)) {                // a spelling one: a hint, not a letter
-            if (near->kind == K_GAPS) {
-                int len = (int)strlen(near->word), pick, tries = 0;
-                do pick = 1 + rand() % (len - 1); while (!(near->hidden & (1u << pick)) && ++tries < 64);
-                if (!(near->hidden & (1u << pick))) for (pick = 1; pick < len && !(near->hidden & (1u << pick)); pick++) ;
-                near->hidden &= ~(1u << pick);
-            } else shuffle_fix_one(near);
-            continue;
-        }
-        near->tail++;
-        if (need(near) <= 0) forest_catch(near);   // the speaker did it all
     }
 }
 
@@ -1407,7 +1436,7 @@ static void trip_tick(double dt) {
 // At home only commands are typed ("mine", "temple", "hole" ...). In the
 // temple, the names of plans and blessings; on trips, the words of the place.
 
-enum { T_CMD, T_TRIP, T_SWAMP, T_PRAY_PLAN, T_PRAY_BLESS, T_PRAY_RECIPE, T_RELOAD };
+enum { T_CMD, T_TRIP, T_SWAMP, T_PRAY_PLAN, T_PRAY_BLESS, T_PRAY_RECIPE, T_TOWER };
 enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PIANO, C_ITEM };
 typedef int (*TargetFn)(const char *s, int kind, int idx, void *ctx);
 
@@ -1435,9 +1464,14 @@ static int each_target(TargetFn f, void *ctx) {
             snprintf(w, sizeof w, "%.*s", trip.place == PLACE_FOREST ? need(t) : WLEN, t->word);
             if (f(w, T_TRIP, i, ctx)) return 1;
         }
-        if (trip.place == PLACE_FOREST)
-            for (int k = 0; k < 3; k++)
-                if (trip.spk[k].ammo < (int)cfg.speaker_ammo && f(trip.spk[k].word, T_RELOAD, k, ctx)) return 1;
+        if (trip.place == PLACE_FOREST)           // towers you can afford, in lanes with room: "mud 2"
+            for (int ty = 1; ty < NTOWERS; ty++)
+                for (int k = 0; k < 3; k++) {
+                    if (trip.acorns < tower_cost(ty) || has_tower(k, ty) || (trip.tw[k][0].type && trip.tw[k][1].type)) continue;
+                    char w[16];
+                    snprintf(w, sizeof w, "%s %d", TOWER_NAME[ty], k + 1);
+                    if (f(w, T_TOWER, ty * 10 + k, ctx)) return 1;
+                }
         return 0;
     }
     if (trip.place) return 0;
@@ -1541,21 +1575,10 @@ static void complete(void) {
     Hit h = {buf, -1, -1};
     if (!each_target(exact_fn, &h)) return;
     switch (h.kind) {
-    case T_RELOAD: {                              // every speaker with this word
-        char w[12];
-        snprintf(w, sizeof w, "%s", trip.spk[h.idx].word);
-        for (int k = 0; k < 3; k++)
-            if (!strcmp(trip.spk[k].word, w)) { trip.spk[k].ammo = (int)cfg.speaker_ammo; speaker_word(k); }
-        play(S_CATCH, 1.5);
-        break;
-    }
+    case T_TOWER: tower_build(h.idx / 10, h.idx % 10); break;
     case T_TRIP: {
         Thing *t = &trip.things[h.idx];
-        if (trip.place == PLACE_FOREST) {
-            if (!t->armor && t->tail) { snprintf(trip.swallow, WLEN, "%s", t->word + need(t)); trip.swallow_until = gclock + 0.8; }
-            forest_catch(t);
-            break;
-        }
+        if (trip.place == PLACE_FOREST) { forest_catch(t); break; }
         if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! get a perch for it in the temple"); }
         else loot(t->word, t->rare, t->x, t->y);
         t->on = 0;
@@ -1608,10 +1631,6 @@ static void key(int ch) {
     if (ch < 32 || ch > 126 || blen >= WLEN + 6) return;
     ch = tolower(ch);
     if (ch == ' ' && blen == 0) return;
-    if (trip.place == PLACE_FOREST && trip.swallow[0] && !blen) {   // the rest of a word a speaker already did: no typo
-        if (gclock < trip.swallow_until && ch == trip.swallow[0]) { memmove(trip.swallow, trip.swallow + 1, strlen(trip.swallow)); return; }
-        trip.swallow[0] = '\0';
-    }
     buf[blen] = (char)ch;
     buf[blen + 1] = '\0';
     if (!any_prefix(buf)) {
@@ -1635,7 +1654,7 @@ static void key(int ch) {
 // ---------------------------------------------------------------- drawing
 
 enum { C_CLOUD = 1, C_CORN, C_SUN, C_TYPED, C_GOLEM, C_BAT, C_DANGER, C_DIM, C_TYPO, C_ROCK, C_GREEN, C_WATER, C_OWL,
-       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK, B_BEAST_BAD, B_HIT, B_LOG, B_BANK, B_WATER };
+       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK, B_BEAST_BAD, B_HIT, B_LOG, B_BANK, B_WATER, B_DARK };
 #define DIM (COLOR_PAIR(C_DIM) | A_DIM)
 
 static void cell(int y, int x, int ch, attr_t a) {
@@ -1950,42 +1969,45 @@ static void draw_trip(void) {
             int fading = gclock - t->born > t->life - 1;
             thing_at((int)t->y, (int)t->x, t->word, B_ROCK, fading ? DIM : A_BOLD, t->rare);
         }
-    } else if (trip.place == PLACE_FOREST) {          // three lanes, a speaker at the start of each
-        int hurt = gclock - trip.hit_at < 0.6;
+    } else if (trip.place == PLACE_FOREST) {          // three lanes, your towers at the start of each
+        int hurt = gclock - trip.hit_at < 0.6, dx0 = dark_x();
         for (int k = 0; k < 3; k++) {
             int y = lane_y(k);
+            for (int r = 0; r < 3; r++)                  // the dark on the far side
+                for (int x = dx0; x < W; x++) cell(y + r, x, ' ', COLOR_PAIR(B_DARK));
             hline_u(y + 3, FENCE_X, W - FENCE_X - 1, "─", DIM);
-            // the speaker: a box with its reload word inside, and its charge under it
-            int empty = trip.spk[k].ammo <= 0, full = trip.spk[k].ammo >= (int)cfg.speaker_ammo;
-            int sp = empty ? B_BEAST_BAD : B_SUNK;
-            fill_box(y, 1, 10, 3, sp, empty ? "empty!" : "speaker");
-            if (full) put(y + 1, 3, "ready", COLOR_PAIR(sp) | A_DIM);
-            else {
-                const char *w = trip.spk[k].word;
-                int mine = blen && !strncmp(w, buf, (size_t)blen) ? blen : 0, n = (int)strlen(w);
-                for (int c = 0; c < n; c++) {
-                    char ch[2] = {w[c], 0};
-                    put(y + 1, 1 + (10 - n) / 2 + c, ch, c < mine ? COLOR_PAIR(B_HIT) | A_BOLD : COLOR_PAIR(sp) | A_BOLD);
+            char num[2] = {(char)('1' + k), 0};
+            put(y + 1, 0, num, A_BOLD);
+            // two places for towers
+            for (int sl = 0; sl < 2; sl++) {
+                int x = 1 + sl * (TOWER_W + 1), ty = trip.tw[k][sl].type;
+                if (!ty) { put(y + 1, x + 2, ".....", DIM); continue; }
+                int pair = ty == TW_WALL ? B_ROCK : ty == TW_TRAP ? B_BEAST_BAD : ty == TW_MUD ? B_LOG : B_SUNK;
+                fill_box(y, x, TOWER_W, 3, pair, TOWER_NAME[ty]);
+                double q = ty == TW_WALL ? trip.tw[k][sl].hp / cfg.wall_secs          // what is left of the wall
+                         : ty == TW_WIND ? 1 - (trip.tw[k][sl].next - gclock) / cfg.wind_every : -1;   // how soon it blows
+                if (q >= 0) {
+                    int n = (int)lround((TOWER_W - 2) * fmax(0, fmin(1, q)));
+                    for (int c = 0; c < TOWER_W - 2; c++) putu(y + 2, x + 1 + c, c < n ? "■" : "·", COLOR_PAIR(pair) | A_BOLD);
                 }
+                if (ty == TW_WIND && gclock - trip.tw[k][sl].fired_at < 0.3)
+                    for (int c = FENCE_X + 2; c < W - 2; c += 3) putu(y + 2, c, "≈", COLOR_PAIR(C_WATER) | A_BOLD);
+                if (ty == TW_MUD) for (int c = FENCE_X + 2; c < dx0; c += 4) put(y + 2, c, ".", COLOR_PAIR(C_ROCK) | A_BOLD);
             }
-            for (int a = 0; a < (int)cfg.speaker_ammo; a++)
-                putu(y + 2, 3 + a, a < trip.spk[k].ammo ? "■" : "·", COLOR_PAIR(sp) | A_BOLD);
-            if (gclock - trip.spk[k].shot_at < 0.18)      // the sound wave
-                for (int x = 12; x < (int)trip.spk[k].shot_x; x += 2) putu(y + 1, x, ")", COLOR_PAIR(C_WATER) | A_BOLD);
-            for (int r = 0; r < 3; r++) putu(y + r, FENCE_X, "┊", hurt ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+            int wall = has_tower(k, TW_WALL);
+            for (int r = 0; r < 3; r++)
+                putu(y + r, FENCE_X, wall ? "█" : "┊", hurt ? COLOR_PAIR(C_DANGER) | A_BOLD : wall ? COLOR_PAIR(C_ROCK) | A_BOLD : DIM);
         }
-        // an animal: a box 3 rows high, its word inside on the middle row.
-        // Typed letters: green; done by a speaker: blue. It moves smoothly (dx).
+        // an animal: a box 3 rows high, its word inside on the middle row. Typed
+        // letters green; out of the dark its letters show one by one (·). It moves smoothly.
         for (int i = 0; i < MAXTHINGS; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
             int x = (int)floor(t->x), y = (int)t->y, n = (int)strlen(t->word);
             draw_dx = (float)(t->x - x);
-            int pair = t->kind == K_ARMOR && t->armor ? B_ROCK : t->kind == K_FAST ? B_BAT
-                     : t->kind == K_GAPS ? B_GOLEM : t->kind == K_SHUFFLE ? B_OWL : B_BEAST;
+            int pair = t->kind == K_ARMOR && t->armor ? B_ROCK : t->kind == K_FAST ? B_BAT : t->kind == K_SHUFFLE ? B_OWL : B_BEAST;
             fill_box(y, x, n + 4, 3, pair, NULL);
-            if (!t->rare && (t->kind == K_GAPS || t->kind == K_SHUFFLE))
-                put(y, x + 1, t->kind == K_GAPS ? "fill in" : "mixed up", COLOR_PAIR(pair) | A_DIM);
+            if (!t->rare && t->kind == K_SHUFFLE) put(y, x + 1, "mixed up", COLOR_PAIR(pair) | A_DIM);
             if (t->rare) {
                 char lab[64];                     // stars, and the name if it fits
                 int ns = t->rare == LEGEND ? 3 : t->rare == EPIC ? 2 : 1;
@@ -1996,9 +2018,8 @@ static void draw_trip(void) {
             }
             if (t->kind == K_ARMOR && t->armor) { put(y + 1, x, "[", COLOR_PAIR(pair) | A_BOLD); put(y + 1, x + n + 3, "]", COLOR_PAIR(pair) | A_BOLD); }
             int got = started(t) ? blen : 0;
-            char show[WLEN * 2];                  // what the box says: the word, with gaps, or mixed up
+            char show[WLEN * 2];                  // what the box says: the word, or mixed up
             snprintf(show, sizeof show, "%s", t->word);
-            if (t->kind == K_GAPS) for (int c = 0; c < n; c++) if (t->hidden & (1u << c)) show[c] = '_';
             if (t->kind == K_SHUFFLE) {           // what you typed in place, then the letters left, as shown
                 char rest[WLEN];
                 snprintf(rest, WLEN, "%s", t->shown);
@@ -2006,17 +2027,36 @@ static void draw_trip(void) {
                 snprintf(show, sizeof show, "%.*s%s", got, t->word, rest);
             }
             for (int c = 0; c < n; c++) {
-                char ch[2] = {c < got ? t->word[c] : show[c], 0};
-                attr_t a = c < got ? COLOR_PAIR(B_HIT) | A_BOLD : c >= n - t->tail ? COLOR_PAIR(B_SUNK) | A_BOLD
-                         : t->kind == K_SHUFFLE && c < t->fixed ? COLOR_PAIR(pair) | A_BOLD | A_UNDERLINE : COLOR_PAIR(pair) | A_BOLD;
+                int seen = c < got || letter_shows(t, c);
+                char ch[2] = {c < got ? t->word[c] : seen ? show[c] : '.', 0};
+                attr_t a = c < got ? COLOR_PAIR(B_HIT) | A_BOLD
+                         : t->kind == K_SHUFFLE && c < t->fixed ? COLOR_PAIR(pair) | A_BOLD | A_UNDERLINE
+                         : seen ? COLOR_PAIR(pair) | A_BOLD : COLOR_PAIR(pair) | A_DIM;
                 put(y + 1, x + 2 + c, ch, a);
             }
             if (t->kind == K_FAST) put(y + 1, x + n + 4, "<<", COLOR_PAIR(C_BAT) | A_BOLD);
             draw_dx = 0;
         }
+        // the towers you can put in: name + lane
+        {
+            int y = lane_y(2) + 4, x = 2;
+            char p[48];
+            snprintf(p, sizeof p, "acorns %d   towers:", trip.acorns);
+            put(y, x, p, COLOR_PAIR(C_CORN) | A_BOLD);
+            x += (int)strlen(p) + 2;
+            static const char *const what[NTOWERS] = {"", "holds them", "catches one", "slows the lane", "blows one back"};
+            for (int ty = 1; ty < NTOWERS; ty++) {
+                int can = trip.acorns >= tower_cost(ty);
+                snprintf(p, sizeof p, "%s %.0f", TOWER_NAME[ty], tower_cost(ty));
+                put(y, x, p, can ? A_BOLD : DIM);
+                put(y + 1, x, what[ty], DIM);
+                x += 16;
+            }
+            put(y + 2, 2, "type a tower and a lane: mud 2", DIM);
+        }
         if (trip.prep_until && !trip.finished) {
             char p[64];
-            snprintf(p, sizeof p, "wave %d in %.0f s: reload the speakers", trip.wave + 1, ceil(trip.prep_until - gclock));
+            snprintf(p, sizeof p, "wave %d in %.0f s: put in towers", trip.wave + 1, ceil(trip.prep_until - gclock));
             put(TRIP_TOP, W / 2 - (int)strlen(p) / 2, p, COLOR_PAIR(C_SUN) | A_BOLD);
         }
         // the combo: x loot, and how long it lasts
@@ -2115,7 +2155,7 @@ static void draw(void) {
     const char *hint = typing ? "type a command  ·  enter / esc: back to walking"
                               : "a d: walk  ·  space: jump  ·  s: down  ·  1 2 3: recipe  ·  e: cook  ·  enter: a command";
     if (piano.on) { draw_piano(); hint = "the piano"; }
-    else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  reload words fill the speakers  ·  esc: home"
+    else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  a tower: mud 2  ·  esc: home"
                                                                              : trip.place == PLACE_SWAMP ? "type a bright pad: hop  ·  reed on the far bank  ·  shore: home  ·  esc"
                                                                              : "type the words  ·  esc: go home"; }
     else if (in_temple) { draw_temple(); hint = "type a name  ·  esc: go home"; }
@@ -2241,6 +2281,7 @@ static void screen_open(void) {
     set_pair(B_LOG, (Color){250, 235, 210, 255}, (Color){125, 85, 50, 255}, 1);
     set_pair(B_BANK, (Color){200, 220, 180, 255}, (Color){45, 75, 40, 255}, 1);
     set_pair(B_WATER, (Color){90, 130, 190, 255}, (Color){24, 44, 78, 255}, 1);
+    set_pair(B_DARK, (Color){60, 60, 70, 255}, (Color){6, 6, 9, 255}, 1);
     screen_size();
     sound_open();
 }
