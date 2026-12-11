@@ -1,0 +1,10 @@
+assets/words.txt: common English nouns that name a physical thing
+(an object, a substance, a plant or animal), 3 to 12 letters.
+
+Word frequencies come from wordfreq (https://github.com/rspeer/wordfreq)
+by Robyn Speer, licensed under CC BY-SA 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/).
+
+Parts of speech and meanings come from Princeton WordNet 3.0
+(https://wordnet.princeton.edu/), under the WordNet license:
+"WordNet 3.0 Copyright 2006 by Princeton University. All rights reserved."

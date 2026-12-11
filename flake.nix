@@ -1,5 +1,5 @@
 {
-  description = "chain: a typing game like a marble shooter, with words (C + raylib)";
+  description = "potion: a typing game where words are ingredients";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }:
     let

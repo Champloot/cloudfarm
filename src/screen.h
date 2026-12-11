@@ -65,8 +65,8 @@ static void putu(int y, int x, const char *s, attr_t a) {     // UTF-8
         s += n > 0 ? n : 1;
     }
 }
-static void hline(int y, int x, int n, const char *ch, attr_t a) { for (int i = 0; i < n; i++) putu(y, x + i, ch, a); }
-static void fill_box(int y, int x, int w, int h, int pair, const char *label) {
+static inline void hline(int y, int x, int n, const char *ch, attr_t a) { for (int i = 0; i < n; i++) putu(y, x + i, ch, a); }
+static inline void fill_box(int y, int x, int w, int h, int pair, const char *label) {
     attr_t a = COLOR_PAIR(pair);
     for (int r = 0; r < h; r++)
         for (int c = 0; c < w; c++) cell(y + r, x + c, ' ', a);
@@ -82,7 +82,7 @@ static Font load_font(const char *name, int px) {     // assets/ next to the bin
     static int cps[256];
     int n = 0;
     for (int c = 32; c < 127; c++) cps[n++] = c;
-    static const int extra[] = {0xB7, 0xD7, 0x2190, 0x2192, 0x2500, 0x2502, 0x25A0, 0x2605, 0x2665, 0x2022};
+    static const int extra[] = {0xB7, 0xD7, 0x2190, 0x2192, 0x2500, 0x2502, 0x25A0, 0x2605, 0x2665, 0x2022, 0x25CF};
     for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) cps[n++] = extra[i];
     char path[PATH_MAX];
     const char *dirs[] = {GetApplicationDirectory(), "./", NULL};
@@ -179,6 +179,8 @@ static void read_keys(void) {
     if (pressed(KEY_ESCAPE)) key(27);
     if (pressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) key(127);
     if (pressed(KEY_ENTER) || pressed(KEY_KP_ENTER)) key('\n');
+    if (pressed(KEY_TAB)) key(9);
+    if (ctrl && pressed(KEY_R)) key(18);
     if (ctrl && (pressed(KEY_W) || pressed(KEY_U))) key(23);
     if (ctrl && pressed(KEY_C)) quit = 1;
     if (ctrl && (pressed(KEY_EQUAL) || pressed(KEY_KP_ADD))) zoom(2);
