@@ -99,7 +99,8 @@ static struct {
     double acorns_start, wall_cost, trap_cost, mud_cost, wind_cost;   // the forest: acorns you get, what towers cost
     double wall_secs, mud_mult, wind_every, wind_push;   // a wall holds them this long; mud: x speed; wind: every s, columns back
     double dark_frac, dark_every;
-    double pace_target, pace_gain, pace_loss, pace_min, pace_max;   // the forest keeps up with you: see forest_pace         // a dark wave (every dark_every-th): the far side is dark, letters show one by one
+    double pace_target, pace_gain, pace_loss, pace_min, pace_max;
+    double puzzle_clock;                  // puzzles: seconds a turn, 0: no clock   // the forest keeps up with you: see forest_pace         // a dark wave (every dark_every-th): the far side is dark, letters show one by one
     double fast_mult, armor_mult;         // x the speed of a fast one, of an armoured one
     // other
     double goal, autosave_secs, speed;
@@ -127,7 +128,7 @@ static struct {
     .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1,
     .acorns_start = 5, .wall_cost = 3, .trap_cost = 4, .mud_cost = 5, .wind_cost = 6,
     .wall_secs = 6, .mud_mult = 0.75, .wind_every = 5, .wind_push = 12, .dark_frac = 0.4, .dark_every = 5,
-    .pace_target = 0.45, .pace_gain = 0.25, .pace_loss = 0.8, .pace_min = 0.5, .pace_max = 6, .fast_mult = 1.6, .armor_mult = 0.6,
+    .puzzle_clock = 0, .pace_target = 0.45, .pace_gain = 0.25, .pace_loss = 0.8, .pace_min = 0.5, .pace_max = 6, .fast_mult = 1.6, .armor_mult = 0.6,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -193,7 +194,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(dark_every), K(pace_target), K(pace_gain), K(pace_loss), K(pace_min), K(pace_max), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(dark_every), K(puzzle_clock), K(pace_target), K(pace_gain), K(pace_loss), K(pace_min), K(pace_max), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -425,7 +426,11 @@ static double zone_w(void) { return recipes[cook.recipe].zone + bless[HANDS].ste
 static double cook_time(double secs) { return secs * pow(cfg.fire_mult, items[FIRE].n); }
 static int golem_cap(void) { return (int)(cfg.golem_batch + cfg.backpack_add * items[BACKPACK].n); }
 static double soil(void) { return 1 + bless[SOIL].step * bless[SOIL].n; }
-static int at_home(void) { return !trip.place && !in_temple && !piano.on; }
+static int puzzle_stars[32];          // puzzles: your best stars for each, saved
+static int pz_on(void);
+static void pz_open(void);
+static void pz_key(int ch);
+static int at_home(void) { return !trip.place && !in_temple && !piano.on && !pz_on(); }
 
 // ---------------------------------------------------------------- sound
 //
@@ -501,6 +506,7 @@ static void save(void) {
     for (int i = 1; i < 4; i++) fprintf(f, "best %d %.1f %d\n", i, st.best_wpm[i], st.best_streak[i]);
     fprintf(f, "bestwave %d\n", st.best_wave);
     fprintf(f, "pace %.3f\n", st.pace);
+    for (int i = 0; i < 32; i++) if (puzzle_stars[i]) fprintf(f, "puzzle %d %d\n", i, puzzle_stars[i]);
     for (int i = 0; i < NANIMALS && i < 256; i++) if (st.known[i]) fprintf(f, "known %s\n", ANIMALS[i]);
     fprintf(f, "font %d\n", font_px);
     if (fclose(f) == 0) rename(tmp, save_path);
@@ -518,6 +524,7 @@ static void load(void) {
                 if (!strcmp(k, items[i].name)) { items[i].has_plan = p != 0; items[i].n = n < 0 ? 0 : n > items[i].max ? items[i].max : n; }
             continue;
         }
+        if (sscanf(line, "puzzle %d %d", &p, &n) == 2) { if (p >= 0 && p < 32) puzzle_stars[p] = n; continue; }
         if (sscanf(line, "known %63s", k) == 1) {
             for (int i = 0; i < NANIMALS && i < 256; i++) if (!strcmp(k, ANIMALS[i])) st.known[i] = 1;
             continue;
@@ -1510,10 +1517,10 @@ static void trip_tick(double dt) {
 // temple, the names of plans and blessings; on trips, the words of the place.
 
 enum { T_CMD, T_TRIP, T_SWAMP, T_PRAY_PLAN, T_PRAY_BLESS, T_PRAY_RECIPE, T_TOWER };
-enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PIANO, C_ITEM };
+enum { C_TEMPLE, C_MINE, C_FOREST, C_SWAMP, C_PUZZLE, C_PIANO, C_ITEM };
 typedef int (*TargetFn)(const char *s, int kind, int idx, void *ctx);
 
-static const char *const CMDS[] = {"temple", "mine", "forest", "swamp", "piano"};
+static const char *const CMDS[] = {"temple", "mine", "forest", "swamp", "puzzle", "piano"};
 
 static int buildable(int i) { return items[i].has_plan && items[i].n < items[i].max; }
 static int plan_visible(int i) {                 // a perch once you have an owl, a backpack once a golem
@@ -1558,8 +1565,8 @@ static int each_target(TargetFn f, void *ctx) {
             if (!recipes[i].has && f(recipes[i].name, T_PRAY_RECIPE, i, ctx)) return 1;
         return 0;
     }
-    for (int i = 0; i < 4; i++) if (f(CMDS[i], T_CMD, i, ctx)) return 1;
-    if (items[PIANO].n && f(CMDS[4], T_CMD, C_PIANO, ctx)) return 1;
+    for (int i = 0; i < 5; i++) if (f(CMDS[i], T_CMD, i, ctx)) return 1;
+    if (items[PIANO].n && f(CMDS[5], T_CMD, C_PIANO, ctx)) return 1;
     for (int i = 0; i < NITEMS; i++)
         if (buildable(i) && f(items[i].name, T_CMD, C_ITEM + i, ctx)) return 1;
     return 0;
@@ -1670,6 +1677,7 @@ static void complete(void) {
         else if (h.idx == C_MINE) trip_start(PLACE_MINE);
         else if (h.idx == C_FOREST) trip_start(PLACE_FOREST);
         else if (h.idx == C_SWAMP) trip_start(PLACE_SWAMP);
+        else if (h.idx == C_PUZZLE) pz_open();
         else if (h.idx == C_PIANO) { piano.on = 1; piano.next_note = gclock + 0.5; memset(piano.notes, 0, sizeof piano.notes); }
         else build(h.idx - C_ITEM);
         typing = 0;
@@ -1679,6 +1687,7 @@ static void complete(void) {
 }
 
 static void key(int ch) {
+    if (pz_on()) { pz_key(ch); return; }
     if (piano.on) {
         if (ch == 27) { piano.on = 0; say("you played %d notes: music for %.0fs", piano.hits, piano.music); piano.hits = piano.misses = 0; }
         else if (ch >= 'a' && ch <= 'z') piano_key(ch);
@@ -1931,8 +1940,8 @@ static void shop_lines(void) {
         x += len;
     }
     x = 1;
-    for (int i = 0; i < 5; i++) {
-        if (i == 4 && !items[PIANO].n) break;
+    for (int i = 0; i < 6; i++) {
+        if (i == 5 && !items[PIANO].n) break;
         word_at(g + 2, x, CMDS[i], i == 0 ? COLOR_PAIR(C_OWL) | A_BOLD : DIM);
         x += (int)strlen(CMDS[i]) + 3;
     }
@@ -2093,10 +2102,12 @@ static void draw_trip(void) {
             if (t->kind == K_ARMOR && t->armor) { put(y + 1, x, "[", COLOR_PAIR(pair) | A_BOLD); put(y + 1, x + n + 3, "]", COLOR_PAIR(pair) | A_BOLD); }
             int got = started(t) ? blen : 0;
             char show[WLEN * 2];                  // what the box says: the word, or mixed up
-            snprintf(show, sizeof show, "%s", t->word);
+            memcpy(show, t->word, WLEN);          // same size: plain copies
+            show[WLEN - 1] = '\0';
             if (t->kind == K_SHUFFLE) {           // what you typed in place, then the letters left, as shown
                 char rest[WLEN];
-                snprintf(rest, WLEN, "%s", t->shown);
+                memcpy(rest, t->shown, WLEN);
+                rest[WLEN - 1] = '\0';
                 for (int c = 0; c < got; c++) { char *q = strchr(rest, t->word[c]); if (q) memmove(q, q + 1, strlen(q)); }
                 snprintf(show, sizeof show, "%.*s%s", got, t->word, rest);
             }
@@ -2224,6 +2235,8 @@ static void draw_trip(void) {
     }
 }
 
+#include "puzzle.c"
+
 static void draw(void) {
     memset(grid, 0, sizeof grid);
     cursor_x = cursor_y = -1;
@@ -2231,7 +2244,8 @@ static void draw(void) {
     top_line();
     const char *hint = typing ? "type a command  ·  enter / esc: back to walking"
                               : "a d: walk  ·  space: jump  ·  s: down  ·  1 2 3: recipe  ·  e: cook  ·  enter: a command";
-    if (piano.on) { draw_piano(); hint = "the piano"; }
+    if (pz_on()) { draw_puzzle(); hint = "type words and spells  ·  go: end your turn  ·  esc: home"; }
+    else if (piano.on) { draw_piano(); hint = "the piano"; }
     else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  a tower: mud 2  ·  tab: a hint (1 acorn)  ·  esc"
                                                                              : trip.place == PLACE_SWAMP ? "type a bright pad: hop  ·  reed on the far bank  ·  shore: home  ·  esc"
                                                                              : "type the words  ·  esc: go home"; }
@@ -2473,6 +2487,7 @@ int main(int argc, char **argv) {
         mountain_tick(dt);              // the mountain works while you are away, too
         piano_tick(dt);
         trip_tick(dt);
+        pz_tick();
         if (at_home()) {                // keys held down: you walk, or the pointer glides
             int keys = !typing;
             int dir = keys ? (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) - (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) : 0;
@@ -2496,7 +2511,7 @@ int main(int argc, char **argv) {
                 if (keys && (pressed(KEY_E) || pressed(KEY_F))) use_key();
             }
         }
-        if (blen && !any_prefix(buf)) clear_buf();
+        if (blen && !pz_on() && !any_prefix(buf)) clear_buf();
         draw();
         screen_paint();
         if (gclock - last_save > cfg.autosave_secs) { save(); last_save = gclock; }
