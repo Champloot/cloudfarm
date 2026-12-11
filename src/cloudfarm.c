@@ -329,8 +329,14 @@ enum { PLACE_NONE, PLACE_MINE, PLACE_FOREST, PLACE_SWAMP };
 enum { COMMON, RARE, EPIC, LEGEND };
 // the forest: lane, fast or armoured (type it twice); tail: letters the speakers
 // have done for you, from the end
-enum { K_PLAIN, K_FAST, K_ARMOR };
-typedef struct { char word[WLEN]; double x, y, born, speed, life, hit_at; int on, owl, rare, beast, lane, kind, armor, tail; } Thing;
+// spelling ones: K_GAPS shows some letters as _, K_SHUFFLE has them mixed up;
+// a speaker helps them instead (shows a letter, puts one in place)
+enum { K_PLAIN, K_FAST, K_ARMOR, K_GAPS, K_SHUFFLE };
+typedef struct {
+    char word[WLEN]; double x, y, born, speed, life, hit_at; int on, owl, rare, beast, lane, kind, armor, tail;
+    unsigned hidden;                  // K_GAPS: letters shown as _
+    int fixed; char shown[WLEN];      // K_SHUFFLE: the first `fixed` letters in place, then shown mixed up
+} Thing;
 static struct {
     int place;
     double until, next;
@@ -354,6 +360,7 @@ static struct {
     double lane_v[4], lane_next[4];           // each lane's speed (+ right, - left), next pad
     struct { int on, rare; double x, back_at; char word[WLEN]; } reeds[5];
     double splash_at;
+    char swallow[WLEN]; double swallow_until;  // the forest: the rest of a word just caught, typed on by habit
 } trip;
 
 static int in_temple;
@@ -1024,6 +1031,17 @@ static void loot(const char *w, int rare, double x, double y);
 
 static int lane_y(int k) { return TRIP_TOP + 3 + k * 6; }
 static int need(const Thing *t) { return (int)strlen(t->word) - t->tail; }   // letters left to type
+static int started(const Thing *t) { return blen && blen <= need(t) && !strncmp(t->word, buf, (size_t)blen); }
+static int spelling_left(const Thing *t) {        // a spelling one that still needs help
+    return (t->kind == K_GAPS && t->hidden) || (t->kind == K_SHUFFLE && t->fixed < (int)strlen(t->word) && strcmp(t->shown, t->word));
+}
+static void shuffle_fix_one(Thing *t) {           // put the next letter in its place
+    int k = t->fixed, n = (int)strlen(t->word);
+    if (k >= n) return;
+    for (int j = k; j < n; j++) if (t->shown[j] == t->word[k]) { char c = t->shown[k]; t->shown[k] = t->shown[j]; t->shown[j] = c; break; }
+    t->fixed++;
+}
+static double loot_bonus = 1;                     // x the next loot (a spelling one is worth more)
 
 static void speaker_word(int k) {                 // often the same as another one: one word, two speakers
     int other = rand() % 3;
@@ -1048,13 +1066,10 @@ static void forest_catch(Thing *t) {
         play(S_CATCH, 0.7);
         return;
     }
+    loot_bonus = t->kind == K_GAPS || t->kind == K_SHUFFLE ? 1.5 : 1;
     loot(t->word, t->rare, t->x, t->y);
+    loot_bonus = 1;
     t->on = 0;
-}
-
-// a speaker hit: maybe what you have typed is enough now
-static void forest_check_buf(Thing *t) {
-    if (blen && blen >= need(t) && !strncmp(t->word, buf, (size_t)blen)) { forest_catch(t); clear_buf(); }
 }
 
 static void forest_spawn(void) {
@@ -1062,12 +1077,14 @@ static void forest_spawn(void) {
     for (int i = 0; i < MAXTHINGS && !t; i++) if (!trip.things[i].on) t = &trip.things[i];
     if (!t) return;
     int n = trip.wave;
-    double r = frand(0, 1), armor_p = n >= 2 ? fmin(0.1 * n, 0.4) : 0, fast_p = fmin(0.1 + 0.07 * n, 0.35);
-    int kind = r < armor_p ? K_ARMOR : r < armor_p + fast_p ? K_FAST : K_PLAIN;
+    double r = frand(0, 1), armor_p = n >= 2 ? fmin(0.1 * n, 0.35) : 0, fast_p = fmin(0.1 + 0.06 * n, 0.3);
+    double gaps_p = n >= 2 ? fmin(0.08 * n, 0.22) : 0, mix_p = n >= 3 ? fmin(0.06 * (n - 1), 0.18) : 0;
+    int kind = r < armor_p ? K_ARMOR : (r -= armor_p) < fast_p ? K_FAST : (r -= fast_p) < gaps_p ? K_GAPS : (r -= gaps_p) < mix_p ? K_SHUFFLE : K_PLAIN;
     const char *w = NULL;
-    for (int tries = 0; tries < 60; tries++) {   // a fast one is short; none twice on screen
+    for (int tries = 0; tries < 60; tries++) {   // a fast one is short, a spelling one long; none twice on screen
         w = ANIMALS[rand() % NANIMALS];
         if (kind == K_FAST && strlen(w) > 5) continue;
+        if ((kind == K_GAPS || kind == K_SHUFFLE) && strlen(w) < 5) continue;
         if (kind == K_ARMOR) w = BEASTS[rand() % NBEASTS];
         int dup = 0;
         for (int j = 0; j < MAXTHINGS; j++) if (trip.things[j].on && !strcmp(trip.things[j].word, w)) dup = 1;
@@ -1084,7 +1101,18 @@ static void forest_spawn(void) {
     t->born = gclock;
     t->rare = roll_rare();
     t->speed = frand(cfg.forest_slow, cfg.forest_fast) * (1 + 0.06 * (n - 1))
-             * (kind == K_FAST ? cfg.fast_mult : kind == K_ARMOR ? cfg.armor_mult : 1);
+             * (kind == K_FAST ? cfg.fast_mult : kind == K_ARMOR ? cfg.armor_mult : kind == K_GAPS || kind == K_SHUFFLE ? 0.8 : 1);
+    int len = (int)strlen(t->word);
+    if (kind == K_GAPS) {                         // hide a third of the letters, never the first
+        int want = len / 3 > 0 ? len / 3 : 1;
+        while (__builtin_popcount(t->hidden) < want) t->hidden |= 1u << (1 + rand() % (len - 1));
+    }
+    if (kind == K_SHUFFLE) {                      // the first letter stays, the rest mixed up
+        snprintf(t->shown, WLEN, "%s", t->word);
+        t->fixed = 1;
+        for (int tries = 0; tries < 20 && !strcmp(t->shown, t->word); tries++)
+            for (int i = len - 1; i > 1; i--) { int j = 1 + rand() % i; char c = t->shown[i]; t->shown[i] = t->shown[j]; t->shown[j] = c; }
+    }
     trip.spawned++;
 }
 
@@ -1140,21 +1168,29 @@ static void forest_tick(double dt) {
     for (int k = 0; k < 3; k++) {
         if (!trip.spk[k].word[0]) speaker_word(k);
         if (trip.spk[k].ammo <= 0 || gclock < trip.spk[k].next_shot) continue;
-        Thing *near = NULL;
+        Thing *near = NULL;                       // the nearest one you haven't started: never change a word under your fingers
         for (int i = 0; i < MAXTHINGS; i++) {
             Thing *t = &trip.things[i];
-            if (t->on && t->lane == k && t->x < W - 4 && (!near || t->x < near->x)) near = t;
+            if (t->on && t->lane == k && t->x < W - 4 && !started(t) && (!near || t->x < near->x)) near = t;
         }
         if (!near) continue;
         trip.spk[k].ammo--;
         trip.spk[k].next_shot = gclock + cfg.speaker_every;
         trip.spk[k].shot_at = gclock;
         trip.spk[k].shot_x = near->x;
-        near->tail++;
         near->hit_at = gclock;
         play(S_KEY, 0.6);
+        if (spelling_left(near)) {                // a spelling one: a hint, not a letter
+            if (near->kind == K_GAPS) {
+                int len = (int)strlen(near->word), pick, tries = 0;
+                do pick = 1 + rand() % (len - 1); while (!(near->hidden & (1u << pick)) && ++tries < 64);
+                if (!(near->hidden & (1u << pick))) for (pick = 1; pick < len && !(near->hidden & (1u << pick)); pick++) ;
+                near->hidden &= ~(1u << pick);
+            } else shuffle_fix_one(near);
+            continue;
+        }
+        near->tail++;
         if (need(near) <= 0) forest_catch(near);   // the speaker did it all
-        else forest_check_buf(near);
     }
 }
 
@@ -1483,7 +1519,7 @@ static void pray_recipe(int i) {
 static void clear_buf(void) { blen = 0; buf[0] = '\0'; }
 
 static void loot(const char *w, int rare, double x, double y) {   // a word caught on a trip: ore, wood or reed
-    int n = word_loot(w, rare);
+    int n = (int)lround(word_loot(w, rare) * loot_bonus);
     trip.chars += (double)strlen(w) + 1;
     play(S_CATCH, 1 + 0.05 * (trip.streak < 10 ? trip.streak : 10));
     if (trip.place == PLACE_FOREST) {             // in a row: more
@@ -1515,7 +1551,11 @@ static void complete(void) {
     }
     case T_TRIP: {
         Thing *t = &trip.things[h.idx];
-        if (trip.place == PLACE_FOREST) { forest_catch(t); break; }
+        if (trip.place == PLACE_FOREST) {
+            if (!t->armor && t->tail) { snprintf(trip.swallow, WLEN, "%s", t->word + need(t)); trip.swallow_until = gclock + 0.8; }
+            forest_catch(t);
+            break;
+        }
         if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! get a perch for it in the temple"); }
         else loot(t->word, t->rare, t->x, t->y);
         t->on = 0;
@@ -1568,6 +1608,10 @@ static void key(int ch) {
     if (ch < 32 || ch > 126 || blen >= WLEN + 6) return;
     ch = tolower(ch);
     if (ch == ' ' && blen == 0) return;
+    if (trip.place == PLACE_FOREST && trip.swallow[0] && !blen) {   // the rest of a word a speaker already did: no typo
+        if (gclock < trip.swallow_until && ch == trip.swallow[0]) { memmove(trip.swallow, trip.swallow + 1, strlen(trip.swallow)); return; }
+        trip.swallow[0] = '\0';
+    }
     buf[blen] = (char)ch;
     buf[blen + 1] = '\0';
     if (!any_prefix(buf)) {
@@ -1937,8 +1981,11 @@ static void draw_trip(void) {
             if (!t->on) continue;
             int x = (int)floor(t->x), y = (int)t->y, n = (int)strlen(t->word);
             draw_dx = (float)(t->x - x);
-            int pair = t->kind == K_ARMOR && t->armor ? B_ROCK : t->kind == K_FAST ? B_BAT : B_BEAST;
+            int pair = t->kind == K_ARMOR && t->armor ? B_ROCK : t->kind == K_FAST ? B_BAT
+                     : t->kind == K_GAPS ? B_GOLEM : t->kind == K_SHUFFLE ? B_OWL : B_BEAST;
             fill_box(y, x, n + 4, 3, pair, NULL);
+            if (!t->rare && (t->kind == K_GAPS || t->kind == K_SHUFFLE))
+                put(y, x + 1, t->kind == K_GAPS ? "fill in" : "mixed up", COLOR_PAIR(pair) | A_DIM);
             if (t->rare) {
                 char lab[64];                     // stars, and the name if it fits
                 int ns = t->rare == LEGEND ? 3 : t->rare == EPIC ? 2 : 1;
@@ -1948,10 +1995,20 @@ static void draw_trip(void) {
                 putu(y, x + 1, lab, COLOR_PAIR(rare_pair(t->rare)) | A_BOLD);
             }
             if (t->kind == K_ARMOR && t->armor) { put(y + 1, x, "[", COLOR_PAIR(pair) | A_BOLD); put(y + 1, x + n + 3, "]", COLOR_PAIR(pair) | A_BOLD); }
-            int got = blen && blen <= need(t) && !strncmp(t->word, buf, (size_t)blen) ? blen : 0;
+            int got = started(t) ? blen : 0;
+            char show[WLEN * 2];                  // what the box says: the word, with gaps, or mixed up
+            snprintf(show, sizeof show, "%s", t->word);
+            if (t->kind == K_GAPS) for (int c = 0; c < n; c++) if (t->hidden & (1u << c)) show[c] = '_';
+            if (t->kind == K_SHUFFLE) {           // what you typed in place, then the letters left, as shown
+                char rest[WLEN];
+                snprintf(rest, WLEN, "%s", t->shown);
+                for (int c = 0; c < got; c++) { char *q = strchr(rest, t->word[c]); if (q) memmove(q, q + 1, strlen(q)); }
+                snprintf(show, sizeof show, "%.*s%s", got, t->word, rest);
+            }
             for (int c = 0; c < n; c++) {
-                char ch[2] = {t->word[c], 0};
-                attr_t a = c < got ? COLOR_PAIR(B_HIT) | A_BOLD : c >= n - t->tail ? COLOR_PAIR(B_SUNK) | A_BOLD : COLOR_PAIR(pair) | A_BOLD;
+                char ch[2] = {c < got ? t->word[c] : show[c], 0};
+                attr_t a = c < got ? COLOR_PAIR(B_HIT) | A_BOLD : c >= n - t->tail ? COLOR_PAIR(B_SUNK) | A_BOLD
+                         : t->kind == K_SHUFFLE && c < t->fixed ? COLOR_PAIR(pair) | A_BOLD | A_UNDERLINE : COLOR_PAIR(pair) | A_BOLD;
                 put(y + 1, x + 2 + c, ch, a);
             }
             if (t->kind == K_FAST) put(y + 1, x + n + 4, "<<", COLOR_PAIR(C_BAT) | A_BOLD);
