@@ -1,9 +1,8 @@
-// chain: a typing game. A long path snakes across the screen to your house;
-// a chain of animals crawls along it. Type an animal to take it out of the
-// chain - that's the only way. What you type in a row, quickly, can make a
-// combo: three of a kind (beasts, birds, fish, bugs, others), or a secret -
-// animals that belong together, like the swan, the crayfish and the pike.
-// Secrets you find go in your book.
+// chain: a typing game like a marble shooter (Zuma). A long path snakes
+// across the screen to your house; a chain of animals crawls along it. You
+// hold an animal: type the word of one on the path and yours goes into the
+// chain in front of it. Three in a row of a colour (or three birds, or
+// three fish) pop. Two animals from a fable side by side: a secret.
 
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
@@ -30,7 +29,6 @@ static double typo_until;
 static char msg[120];
 static double msg_until;
 
-static double frand_(void) { return rand() / ((double)RAND_MAX + 1); }
 static void clear_buf(void) { blen = 0; buf[0] = '\0'; }
 static void say(const char *fmt, ...) {
     va_list ap;
@@ -40,72 +38,60 @@ static void say(const char *fmt, ...) {
     msg_until = gclock + 4;
 }
 
-// ---------------------------------------------------------------- combos
+// ---------------------------------------------------------------- the rules
 //
-// Only typing takes an animal out of the chain. What you type in a row,
-// quickly (each word within COMBO_SECS of the last, no typo between), can
-// make a combo. Six of them:
-//   three orange in a row, three blue in a row (grey ones are nothing);
-//   three birds in a row, three fish in a row (you know them by the word);
-//   two secrets: animals that belong together, in your book once found.
+// You hold an animal (and see the next one; space swaps them). Type the word
+// of an animal on the path: yours flies there and goes into the chain just
+// in front of it (on your house's side). Three or more in a row of one
+// colour pop - or three birds, or three fish. A pop leaves a gap; if the two
+// across it match, the front part is pulled back, and when it meets the
+// back they may pop too: a chain reaction. Two secrets: put the right two
+// animals side by side and something happens; found ones go in your book.
 
 enum { CL_ORANGE, CL_BLUE, CL_GREY, NCOLOURS };
+static const char *const COLOUR_NAME[NCOLOURS] = {"orange", "blue", "grey"};
 static int colour_pair(int c) { return c == CL_ORANGE ? B_ORANGE : c == CL_BLUE ? B_BLUE : B_GREY; }
 
 enum { E_STOP, E_SLOW, E_BACK, E_FRONT };
-typedef struct { const char *name, *what; int by_colour, which, effect; double arg; } Run;   // three in a row
-static const Run RUNS[] = {
-    {"three orange", "the two nearest your house are gone", 1, CL_ORANGE, E_FRONT, 2},
-    {"three blue", "the chain rolls back", 1, CL_BLUE, E_BACK, 1.5},
-    {"a flock of birds", "the chain stands still", 0, K_BIRD, E_STOP, 2.5},
-    {"a school of fish", "the chain goes slow", 0, K_FISH, E_SLOW, 5},
+typedef struct { const char *name, *what; const char *a, *b; int effect; double arg; } Secret;
+static const Secret SECRETS[] = {
+    {"the crow and the fox", "the fox gets the cheese: the three nearest your house are gone", "crow", "fox", E_FRONT, 3},
+    {"the tortoise and the hare", "slow and steady: the chain goes at half speed", "tortoise", "hare", E_SLOW, 8},
 };
-#define NRUNS ((int)(sizeof RUNS / sizeof *RUNS))
-typedef struct { const char *name, *what; const char *members[6]; int effect; double arg; } Combo;
-static const Combo COMBOS[] = {
-    {"the crow and the fox", "the fox gets the cheese: the three nearest your house are gone", {"crow", "fox"}, E_FRONT, 3},
-    {"the tortoise and the hare", "slow and steady: the chain goes at half speed", {"tortoise", "hare"}, E_SLOW, 8},
-};
-#define NCOMBOS ((int)(sizeof COMBOS / sizeof *COMBOS))
-#define COMBO_SECS 3.5
+#define NSECRETS ((int)(sizeof SECRETS / sizeof *SECRETS))
 static int found[32];                  // secrets found, saved
 
-static int animal_index(const char *w) {
-    for (int i = 0; i < NANIMALS; i++) if (!strcmp(ANIMALS[i].word, w)) return i;
-    return -1;
-}
-static int combo_size(const Combo *c) { int n = 0; while (n < 6 && c->members[n]) n++; return n; }
-static int found_count(void) { int n = 0; for (int i = 0; i < NCOMBOS; i++) n += found[i]; return n; }
+static int found_count(void) { int n = 0; for (int i = 0; i < NSECRETS; i++) n += found[i]; return n; }
 
 // ---------------------------------------------------------------- levels
 
-typedef struct { const char *title, *hint; int count; double speed, intro, combo_chance; } Level;
+typedef struct { const char *title, *hint; int count; double speed, intro; } Level;
 static const Level LEVELS[] = {
-    {"the path", "type an animal to take it out. three in a row, quickly: orange, blue, birds or fish - a combo.",
-     30, 2.5, 0.3, 0.15},
-    {"faster", "two pairs of animals belong together, like in a fable: type them one after the other. found ones go in your book.",
-     45, 3.2, 0.35, 0.2},
-    {"faster still", "a gap stops everything in front of it, until the back closes it.",
-     60, 4.0, 0.4, 0.2},
+    {"the path", "type an animal on the path: yours goes in front of it. three of a colour in a row pop.",
+     30, 2.0, 0.3},
+    {"birds and fish", "three birds in a row pop too, and three fish. space swaps what you hold.",
+     45, 2.6, 0.35},
+    {"faster", "a pop leaves a gap; if the two across it match, they come together: another pop.",
+     60, 3.2, 0.4},
 };
 #define NLEVELS ((int)(sizeof LEVELS / sizeof *LEVELS))
 static int solved[32];                 // saved
 
 // ---------------------------------------------------------------- the chain
 
-#define MAXB 96
+#define MAXB 128
 #define CONNECT 2                      // a path's turn down to the next row, in columns
-typedef struct { int on, len, kind, colour; double s; char word[WLEN]; } Bead;   // s: its front, along the path
+typedef struct { int on, len, kind, colour, animal; double s; char word[WLEN]; } Bead;   // s: its front, along the path
 
 enum { PLAY, WON, LOST };
 static struct {
     int level, state, book;
     Bead b[MAXB]; int n;               // front (nearest your house) first
-    int spawned, caught, gone, combos;
-    double stop_until, slow_until, back_until, back_speed;
-    struct { int animal, colour; double at; } typed[8]; int nt;   // what you typed in a row
-    const char *pending[8]; int npend;  // animals that come next (a secret slipped in)
-    char flash[120]; double flash_at;   // the last combo, big
+    Bead hold, next;                   // yours
+    int spawned, shots, popped, combo, best_combo;
+    double stop_until, slow_until, last_pop;
+    char flash[140]; double flash_at;  // the last thing that happened, big
+    int shot_at; double shot_t;        // where your last one went (a flash)
 } g;
 
 // the path: rows from the top, left to right, then right to left ...
@@ -122,34 +108,28 @@ static int bead_row(const Bead *b) {
     return r < 0 ? 0 : r >= path_rows() ? path_rows() - 1 : r;
 }
 
-// now and then a secret's animals come in together, in any order
-static void maybe_slip_in_a_secret(void) {
-    if (g.npend || frand_() >= LEVELS[g.level].combo_chance) return;
-    const Combo *c = &COMBOS[rand() % NCOMBOS];
-    int n = combo_size(c);
-    for (int i = 0; i < n; i++) g.pending[g.npend++] = c->members[i];
-    for (int i = n - 1; i > 0; i--) { int j = rand() % (i + 1); const char *t = g.pending[i]; g.pending[i] = g.pending[j]; g.pending[j] = t; }
+static Bead new_bead(int animal, int colour) {
+    Bead b;
+    memset(&b, 0, sizeof b);
+    b.on = 1;
+    b.animal = animal;
+    snprintf(b.word, WLEN, "%s", ANIMALS[animal].word);
+    b.len = (int)strlen(b.word) + 2;
+    b.kind = ANIMALS[animal].kind;
+    b.colour = colour;
+    return b;
+}
+
+static int colour_on_path(void) {                  // what you get to hold: a colour that's on the path
+    if (!g.n) return rand() % NCOLOURS;
+    return g.b[rand() % g.n].colour;
 }
 
 static void spawn(double front) {                  // a new one at the back
     if (g.n >= MAXB) return;
-    maybe_slip_in_a_secret();
-    const char *w = NULL;
-    if (g.npend) {
-        w = g.pending[0];
-        memmove(g.pending, g.pending + 1, sizeof g.pending[0] * (size_t)--g.npend);
-    } else
-        w = ANIMALS[rand() % NANIMALS].word;     // few animals: they repeat, their colours tell them apart
-    int ai = animal_index(w);
-    Bead *b = &g.b[g.n++];
-    memset(b, 0, sizeof *b);
-    snprintf(b->word, WLEN, "%s", w);
-    b->on = 1;
-    b->len = (int)strlen(w) + 2;
-    b->kind = ai >= 0 ? ANIMALS[ai].kind : K_BEAST;
-    double r = frand_();
-    b->colour = r < 0.3 ? CL_ORANGE : r < 0.6 ? CL_BLUE : CL_GREY;
-    b->s = front;
+    g.b[g.n] = new_bead(rand() % NANIMALS, rand() % NCOLOURS);
+    g.b[g.n].s = front;
+    g.n++;
     g.spawned++;
 }
 
@@ -160,63 +140,98 @@ static void compact(void) {
 }
 
 static int touching(int i) { return i + 1 < g.n && back_of(&g.b[i]) - g.b[i + 1].s < 0.05; }   // i and the one behind it
+static int matches_kind(int k) { return k == K_BIRD || k == K_FISH; }
+static int same(const Bead *a, const Bead *b) { return a->colour == b->colour || (matches_kind(a->kind) && a->kind == b->kind); }
 
-// what a combo does
+// what a secret does
 static void effect(int e, double arg) {
-    const Level *L = &LEVELS[g.level];
     switch (e) {
     case E_STOP: g.stop_until = fmax(g.stop_until, gclock + arg); break;
     case E_SLOW: g.slow_until = fmax(g.slow_until, gclock + arg); break;
-    case E_BACK: g.back_until = gclock + arg; g.back_speed = 2.5 * L->speed; break;
-    case E_FRONT: for (int i = 0; i < g.n && i < (int)arg; i++) { g.b[i].on = 0; g.gone++; } break;
+    case E_FRONT: for (int i = 0; i < g.n && i < (int)arg; i++) g.b[i].on = 0; compact(); break;
     }
-    compact();
 }
 
-// you typed an animal: does what you typed in a row make a combo?
-static void check_combo(void) {
-    for (int c = 0; c < NCOMBOS; c++) {            // a secret: its animals, the last ones you typed, any order
-        int n = combo_size(&COMBOS[c]);
-        if (g.nt < n) continue;
-        int all = 1;
-        for (int m = 0; m < n && all; m++) {
-            int here = 0;
-            for (int k = g.nt - n; k < g.nt; k++) if (!strcmp(ANIMALS[g.typed[k].animal].word, COMBOS[c].members[m])) here = 1;
-            all = here;
-        }
-        if (!all) continue;
+// a secret: two animals side by side
+static int check_secret(int i) {
+    if (i < 0 || i + 1 >= g.n || !touching(i)) return 0;
+    for (int c = 0; c < NSECRETS; c++) {
+        const char *x = g.b[i].word, *y = g.b[i + 1].word;
+        if (!((!strcmp(x, SECRETS[c].a) && !strcmp(y, SECRETS[c].b)) || (!strcmp(x, SECRETS[c].b) && !strcmp(y, SECRETS[c].a)))) continue;
         int fresh = !found[c];
         found[c] = 1;
-        snprintf(g.flash, sizeof g.flash, "%s%s! %s", fresh ? "a secret: " : "", COMBOS[c].name, COMBOS[c].what);
+        snprintf(g.flash, sizeof g.flash, "%s%s! %s", fresh ? "a secret: " : "", SECRETS[c].name, SECRETS[c].what);
         g.flash_at = gclock;
-        g.combos++;
-        g.nt = 0;
+        g.b[i].on = g.b[i + 1].on = 0;             // they go, into the story
+        compact();
         play(S_CATCH, 0.7); play(S_CATCH, 1.5);
-        effect(COMBOS[c].effect, COMBOS[c].arg);
-        return;
+        effect(SECRETS[c].effect, SECRETS[c].arg);
+        return 1;
     }
-    if (g.nt < 3) return;                          // three in a row: of a colour, or of a kind
-    for (int r = 0; r < NRUNS; r++) {
-        int all = 1;
-        for (int k = g.nt - 3; k < g.nt; k++)
-            all &= RUNS[r].by_colour ? g.typed[k].colour == RUNS[r].which : ANIMALS[g.typed[k].animal].kind == RUNS[r].which;
-        if (!all) continue;
-        snprintf(g.flash, sizeof g.flash, "%s! %s", RUNS[r].name, RUNS[r].what);
-        g.flash_at = gclock;
-        g.combos++;
-        g.nt = 0;
-        play(S_CATCH, 1.3);
-        effect(RUNS[r].effect, RUNS[r].arg);
-        return;
+    return 0;
+}
+
+// around i: three or more in a row, touching, of a colour (or birds, or fish), pop
+static int check_pop(int i) {
+    if (i < 0 || i >= g.n) return 0;
+    int best_a = i, best_z = i;
+    for (int mode = 0; mode < 2; mode++) {         // 0: its colour, 1: its kind (birds, fish)
+        if (mode == 1 && !matches_kind(g.b[i].kind)) continue;
+        int a = i, z = i;
+        #define MATCH(j) (mode ? g.b[j].kind == g.b[i].kind : g.b[j].colour == g.b[i].colour)
+        while (a > 0 && touching(a - 1) && MATCH(a - 1)) a--;
+        while (z + 1 < g.n && touching(z) && MATCH(z + 1)) z++;
+        #undef MATCH
+        if (z - a > best_z - best_a) { best_a = a; best_z = z; }
     }
+    int n = best_z - best_a + 1;
+    if (n < 3) return 0;
+    const char *what = g.b[best_a].colour == g.b[best_z].colour && g.b[best_a].colour == g.b[i].colour
+                     ? COLOUR_NAME[g.b[i].colour] : g.b[i].kind == K_BIRD ? "birds" : "fish";
+    for (int k = best_a; k <= best_z; k++) g.b[k].on = 0;
+    g.popped += n;
+    g.combo = gclock - g.last_pop < 2.5 ? g.combo + 1 : 1;
+    if (g.combo > g.best_combo) g.best_combo = g.combo;
+    g.last_pop = gclock;
+    snprintf(g.flash, sizeof g.flash, g.combo > 1 ? "%d %s popped!  chain x%d" : "%d %s popped!", n, what, g.combo);
+    g.flash_at = gclock;
+    play(S_CATCH, 1 + 0.15 * g.combo);
+    compact();
+    return 1;
 }
 
 static void start(int level) {
     memset(&g, 0, sizeof g);
     g.level = level;
     g.state = PLAY;
+    g.hold = new_bead(rand() % NANIMALS, rand() % NCOLOURS);
+    g.next = new_bead(rand() % NANIMALS, rand() % NCOLOURS);
+    g.shot_at = -1;
     msg[0] = '\0';
     clear_buf();
+}
+
+// yours goes in just in front of the one at i (on your house's side)
+static void shoot(int i) {
+    if (g.n >= MAXB) return;
+    Bead b = g.hold;
+    b.s = g.b[i].s + b.len;
+    memmove(&g.b[i + 1], &g.b[i], sizeof g.b[0] * (size_t)(g.n - i));
+    g.b[i] = b;
+    g.n++;
+    for (int k = i; k >= 0; k--) {                 // the ones in front, touching, are pushed on
+        if (k + 1 < g.n) {
+            double min = g.b[k + 1].s + g.b[k].len;
+            if (g.b[k].s < min) g.b[k].s = min;
+        }
+    }
+    g.shots++;
+    g.shot_at = i; g.shot_t = gclock;
+    g.hold = g.next;
+    g.next = new_bead(rand() % NANIMALS, colour_on_path());
+    play(S_KEY, 0.7);
+    if (check_secret(i) || check_secret(i - 1)) return;
+    check_pop(i);
 }
 
 static void tick(double dt) {
@@ -225,18 +240,26 @@ static void tick(double dt) {
     double P = path_len(), v = L->speed;
     if ((g.n == 0 || g.b[0].s < L->intro * P) && g.spawned < L->count) v *= 10;   // it rolls in fast at first
     if (gclock < g.slow_until) v *= 0.5;
-    if (g.nt && gclock - g.typed[g.nt - 1].at > COMBO_SECS) g.nt = 0;   // too slow: the run is over
-    if (gclock < g.back_until) {                   // back: the whole chain rolls back
-        for (int i = 0; i < g.n; i++) g.b[i].s = fmax(g.b[i].s - g.back_speed * dt, (double)g.b[i].len);
-    } else if (gclock >= g.stop_until) {           // the back part is pushed; in front of a gap it waits
+    int gap_before[MAXB];
+    for (int i = 0; i + 1 < g.n; i++) gap_before[i] = !touching(i);
+    if (gclock >= g.stop_until) {                  // the back part is pushed
         int first = g.n - 1;
         while (first > 0 && touching(first - 1)) first--;
         for (int i = first; i < g.n; i++) g.b[i].s += v * dt;
+    }
+    for (int i = 0; i + 1 < g.n; i++) {            // a front part whose end matches across the gap is pulled back
+        if (touching(i) || !same(&g.b[i], &g.b[i + 1])) continue;
+        int a = i;
+        while (a > 0 && touching(a - 1)) a--;
+        double pull = fmin(3 * L->speed * dt, back_of(&g.b[i]) - g.b[i + 1].s);
+        for (int k = a; k <= i; k++) g.b[k].s -= pull;
     }
     for (int i = g.n - 2; i >= 0; i--) {           // nothing overlaps: the back pushes the front on
         double min = g.b[i + 1].s + g.b[i].len;
         if (g.b[i].s < min) g.b[i].s = min;
     }
+    for (int i = 0; i + 1 < g.n; i++)              // gaps that closed: maybe a pop, a secret
+        if (gap_before[i] && touching(i) && (check_secret(i) || check_pop(i) || check_pop(i + 1))) break;
     if (g.spawned < L->count && (g.n == 0 || back_of(&g.b[g.n - 1]) >= 0))
         spawn(g.n ? back_of(&g.b[g.n - 1]) : 0);
     if (g.n && g.b[0].s >= P) {
@@ -246,7 +269,7 @@ static void tick(double dt) {
     } else if (!g.n && g.spawned >= L->count) {
         g.state = WON;
         solved[g.level] = 1;
-        say("solved! %d typed, %d combos", g.caught, g.combos);
+        say("solved! %d shots, %d popped, best chain x%d", g.shots, g.popped, g.best_combo);
         play(S_CATCH, 1.4);
     }
 }
@@ -265,7 +288,7 @@ static int targets(TargetFn f, void *ctx) {
         if (g.level > 0 && f("prev", T_PREV, 0, ctx)) return 1;
         return 0;
     }
-    for (int i = 0; i < g.n; i++) {                // a word takes the one nearest your house
+    for (int i = 0; i < g.n; i++) {                // a word aims at the one nearest your house
         if (back_of(&g.b[i]) <= -0.5) continue;
         int nearer = 0;
         for (int j = 0; j < i && !nearer; j++) nearer = !strcmp(g.b[j].word, g.b[i].word);
@@ -274,7 +297,7 @@ static int targets(TargetFn f, void *ctx) {
     return 0;
 }
 
-static int next_to_go(int i) {                     // is this the one your word would take
+static int aimed(int i) {                          // is this the one your word aims at
     for (int j = 0; j < i; j++) if (!strcmp(g.b[j].word, g.b[i].word)) return 0;
     return 1;
 }
@@ -291,21 +314,7 @@ static int exact_fn(const char *s, int kind, int arg, void *ctx) {
 
 static void act(int kind, int arg) {
     switch (kind) {
-    case T_WORD: {                                 // out of the chain: a gap
-        int ai = animal_index(g.b[arg].word);
-        if (g.nt && gclock - g.typed[g.nt - 1].at > COMBO_SECS) g.nt = 0;
-        if (g.nt == 8) { memmove(g.typed, g.typed + 1, sizeof g.typed[0] * 7); g.nt = 7; }
-        g.typed[g.nt].animal = ai >= 0 ? ai : 0;
-        g.typed[g.nt].colour = g.b[arg].colour;
-        g.typed[g.nt].at = gclock;
-        g.nt++;
-        g.b[arg].on = 0;
-        compact();
-        g.caught++;
-        play(S_CATCH, 1);
-        check_combo();
-        break;
-    }
+    case T_WORD: shoot(arg); break;
     case T_BOOK: g.book = !g.book; break;
     case T_RETRY: start(g.level); return;
     case T_NEXT: start(g.level + 1); return;
@@ -324,16 +333,17 @@ static void key(int ch) {
     if (ch == 127 || ch == 8) { if (blen) buf[--blen] = '\0'; return; }
     if (ch == 23 || ch == 21) { clear_buf(); return; }
     if (ch == '\n' || ch == '\r') { if (blen) complete(); return; }
+    if (ch == ' ' && blen == 0) {                  // swap what you hold and the next one
+        if (g.state == PLAY && !g.book) { Bead t = g.hold; g.hold = g.next; g.next = t; play(S_KEY, 1.4); }
+        return;
+    }
     if (ch < 32 || ch > 126 || blen >= WLEN + 6) return;
     ch = tolower(ch);
-    if (ch == ' ' && blen == 0) return;
     buf[blen] = (char)ch;
     buf[blen + 1] = '\0';
-    if (!targets(prefix_fn, &(Hit){buf, 0, 0})) {  // a typo: the letter doesn't go in, and the run is over
+    if (!targets(prefix_fn, &(Hit){buf, 0, 0})) {  // a typo: the letter doesn't go in
         buf[blen] = '\0';
         typo_until = gclock + 0.2;
-        if (g.nt > 1) say("a typo: the run is broken");
-        g.nt = 0;
         play(S_TYPO, 1);
         return;
     }
@@ -347,28 +357,30 @@ static void key(int ch) {
 static void draw_book(void) {
     char s[200];
     int y = 4;
-    snprintf(s, sizeof s, "your book: %d of %d secrets found      (book or esc: close)", found_count(), NCOMBOS);
+    snprintf(s, sizeof s, "your book: %d of %d secrets found      (book or esc: close)", found_count(), NSECRETS);
     put(y, 4, s, A_BOLD);
     y += 2;
-    for (int c = 0; c < NCOMBOS; c++) {
+    for (int c = 0; c < NSECRETS; c++) {
         if (found[c]) {
-            put(y, 6, COMBOS[c].name, COLOR_PAIR(C_GOLD) | A_BOLD);
-            char m[80] = "";
-            for (int i = 0; i < combo_size(&COMBOS[c]); i++) { strcat(m, i ? " + " : ""); strcat(m, COMBOS[c].members[i]); }
-            put(y + 1, 8, m, A_BOLD);
-            put(y + 1, 10 + (int)strlen(m), COMBOS[c].what, DIM);
+            put(y, 6, SECRETS[c].name, COLOR_PAIR(C_GOLD) | A_BOLD);
+            snprintf(s, sizeof s, "%s + %s", SECRETS[c].a, SECRETS[c].b);
+            put(y + 1, 8, s, A_BOLD);
+            put(y + 1, 10 + (int)strlen(s), SECRETS[c].what, DIM);
+            y += 3;
         } else {
-            snprintf(s, sizeof s, "? %d animals that belong together - a fable", combo_size(&COMBOS[c]));
-            put(y, 6, s, DIM);
+            put(y, 6, "? two animals that belong together - a fable. put them side by side.", DIM);
+            y += 2;
         }
-        y += found[c] ? 3 : 2;
     }
     y += 1;
-    put(y++, 4, "three in a row, quickly:", A_BOLD);
-    for (int r = 0; r < NRUNS; r++) {
-        snprintf(s, sizeof s, "%s: %s", RUNS[r].name, RUNS[r].what);
-        put(y++, 6, s, DIM);
-    }
+    put(y++, 4, "three or more in a row pop:", A_BOLD);
+    put(y++, 6, "of one colour: orange, blue or grey", DIM);
+    put(y++, 6, "or birds (crow, owl, swan, duck), or fish (pike, carp)", DIM);
+}
+
+static void bead_box(int y, int x, const Bead *b, attr_t extra) {
+    fill_box(y, x, b->len - 1, 1, colour_pair(b->colour), NULL);
+    put(y, x + 1, b->word, COLOR_PAIR(colour_pair(b->colour)) | A_BOLD | extra);
 }
 
 static void draw(void) {
@@ -384,7 +396,7 @@ static void draw(void) {
         putu(1, x, s, i == g.level ? A_BOLD | A_UNDERLINE : solved[i] ? COLOR_PAIR(C_GOLD) | A_BOLD : DIM);
         x += 5;
     }
-    snprintf(s, sizeof s, "secrets %d/%d (book)", found_count(), NCOMBOS);
+    snprintf(s, sizeof s, "secrets %d/%d (book)", found_count(), NSECRETS);
     put(1, W - 2 - (int)strlen(s), s, COLOR_PAIR(C_GOLD));
     put(2, 2, L->hint, DIM);
     if (g.book) { draw_book(); goto input; }
@@ -407,56 +419,34 @@ static void draw(void) {
         double fl = row % 2 == 0 ? path_x0() + ub : path_x1() - uf + 1;   // its left edge, in columns
         int left = (int)floor(fl), y = top + row * 2, pair = colour_pair(b->colour), n = (int)strlen(b->word);
         draw_dx = (float)(fl - left);
+        int mine = g.state == PLAY && blen && !strncmp(b->word, buf, (size_t)blen) && aimed(i) ? blen : 0;
         for (int c = 0; c < b->len - 1; c++)       // a gap of one between them
             if (left + c >= path_x0() && left + c <= path_x1()) cell(y, left + c, ' ', COLOR_PAIR(pair));
-        int mine = g.state == PLAY && blen && !strncmp(b->word, buf, (size_t)blen) && next_to_go(i) ? blen : 0;
         for (int c = 0; c < n; c++) {
             int cx = left + c + (b->len - 1 - n) / 2;
             if (cx < path_x0() || cx > path_x1()) continue;
             char cc[2] = {b->word[c], 0};
             put(y, cx, cc, c < mine ? COLOR_PAIR(B_HIT) | A_BOLD : COLOR_PAIR(pair) | A_BOLD);
         }
+        if (mine && b->len > 2) {                  // where yours will go: just in front of it
+            int ax = row % 2 == 0 ? left + b->len - 1 : left - 1;
+            putu(y - 1 < top ? y + 1 : y - 1, ax, row % 2 == 0 ? "→" : "←", COLOR_PAIR(C_TYPED) | A_BOLD);
+        }
         draw_dx = 0;
     }
 
-    // your run, and how long it lasts; the last combo; a secret you know that's on the path
+    // what you hold, the next one; what happened
     int y = top + R * 2;
-    put(y, 2, "in a row:", A_BOLD);
-    x = 12;
-    for (int k = 0; k < g.nt; k++) {
-        const Animal *a = &ANIMALS[g.typed[k].animal];
-        fill_box(y, x, (int)strlen(a->word) + 2, 1, colour_pair(g.typed[k].colour), a->word);
-        x += (int)strlen(a->word) + 3;
-    }
-    if (g.nt) {
-        double left = COMBO_SECS - (gclock - g.typed[g.nt - 1].at);
-        int n = (int)lround(10 * fmax(0, left) / COMBO_SECS);
-        for (int i = 0; i < 10; i++) putu(y, x + 1 + i, i < n ? "■" : "·", i < n ? COLOR_PAIR(C_GOLD) | A_BOLD : DIM);
-    }
-    snprintf(s, sizeof s, "typed %d   combos %d   to come %d   %s", g.caught, g.combos, L->count - g.spawned,
-             gclock < g.stop_until ? "stopped" : gclock < g.back_until ? "rolling back" : gclock < g.slow_until ? "slow" : "");
+    put(y, 2, "you hold", A_BOLD);
+    bead_box(y, 11, &g.hold, 0);
+    put(y, 12 + g.hold.len, "next", DIM);
+    bead_box(y, 17 + g.hold.len, &g.next, A_DIM);
+    put(y, 18 + g.hold.len + g.next.len, "space: swap", DIM);
+    snprintf(s, sizeof s, "shots %d   popped %d   to come %d   %s", g.shots, g.popped, L->count - g.spawned,
+             gclock < g.stop_until ? "stopped" : gclock < g.slow_until ? "slow" : "");
     put(y, W - 2 - (int)strlen(s), s, DIM);
     if (g.flash[0] && gclock - g.flash_at < 4) put(y + 1, 2, g.flash, COLOR_PAIR(C_GOLD) | A_BOLD);
-    else
-        for (int c = 0; c < NCOMBOS; c++) {        // one you know, all on the path now
-            if (!found[c]) continue;
-            int all = 1;
-            for (int m = 0; m < combo_size(&COMBOS[c]); m++) {
-                int here = 0;
-                for (int i = 0; i < g.n; i++) if (back_of(&g.b[i]) > -0.5 && !strcmp(g.b[i].word, COMBOS[c].members[m])) here = 1;
-                all &= here;
-            }
-            if (all) { snprintf(s, sizeof s, "on the path: %s", COMBOS[c].name); put(y + 1, 2, s, COLOR_PAIR(C_MANA) | A_BOLD); break; }
-        }
-    {                                              // the combos you can always make
-        int lx = 2;
-        put(y + 2, lx, "three in a row, quickly:", DIM);
-        lx += 25;
-        fill_box(y + 2, lx, 8, 1, B_ORANGE, "orange"); lx += 9;
-        fill_box(y + 2, lx, 6, 1, B_BLUE, "blue"); lx += 8;
-        put(y + 2, lx, "birds  fish", A_BOLD); lx += 13;
-        put(y + 2, lx, "and two secrets", COLOR_PAIR(C_GOLD));
-    }
+    put(y + 2, 2, "type an animal on the path: yours goes in front of it. three in a row pop: a colour, birds, fish", DIM);
     if (msg[0] && g.state != PLAY) put(y + 3, 2, msg, g.state == LOST ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_GOLD) | A_BOLD);
     if (g.state != PLAY)
         put(y + 4, 2, g.state == WON ? (g.level + 1 < NLEVELS ? "next / retry" : "all done! retry / prev") : "retry", A_BOLD);
@@ -465,7 +455,7 @@ input:;
     int iy = H - 1;
     put(iy, 1, ">", A_BOLD);
     put(iy, 3, buf, gclock < typo_until ? COLOR_PAIR(C_TYPO) | A_BOLD | A_REVERSE : COLOR_PAIR(C_TYPED) | A_BOLD);
-    const char *hint = "type the animals  ·  book: your secrets  ·  ctrl +/-: text size  ·  esc: quit";
+    const char *hint = "book: your secrets  ·  ctrl +/-: text size  ·  esc: quit";
     if (gclock < msg_until && g.state == PLAY) hint = msg;
     int hl = 0;
     for (const char *q = hint; *q; q++) hl += (*q & 0xc0) != 0x80;   // letters, not bytes
