@@ -48,7 +48,7 @@ typedef unsigned attr_t;
 #define A_UNDERLINE 0x800u
 #define MAXCOLS 400
 #define MAXROWS 160
-typedef struct { int ch; attr_t a; float dx; } Cell;   // dx: drawn this many columns to the right (smooth motion)
+typedef struct { int ch; attr_t a; float dx; int under_ch; attr_t under; } Cell;   // dx: drawn this many columns to the right (smooth motion); under: what it covers
 static Cell grid[MAXROWS][MAXCOLS];
 static int cursor_x = -1, cursor_y = -1;
 static float draw_dx;                  // what cell() gives the cells it writes
@@ -81,7 +81,10 @@ static struct {
     double trip_secs;
     double mine_every, mine_life, mine_max;
     double forest_every, forest_slow, forest_fast, owl_chance;
-    double swamp_show, swamp_letter, swamp_answer, swamp_easy;
+    double swamp_show, swamp_letter, swamp_answer, swamp_easy;   // (the old swamp; unused)
+    double swamp_secs, swamp_slow, swamp_fast;   // the swamp: seconds; pads float at slow..fast columns a second
+    double lily_float, lily_warn, lily_under;    // a lily: up, shaking, under the water (seconds)
+    double frog_reach, log_chance;               // how far to the side you can jump; this share are logs
     double owl_start;
     double rare_chance, epic_chance, legend_chance;   // a thing on a trip: rare, epic, legendary
     double rare_mult, epic_mult, legend_mult;         // x the loot
@@ -110,6 +113,8 @@ static struct {
     .mine_every = 1.35, .mine_life = 6.4, .mine_max = 4,
     .forest_every = 1.2, .forest_slow = 2.5, .forest_fast = 4.5, .owl_chance = 0.08,
     .swamp_show = 1.2, .swamp_letter = 0.15, .swamp_answer = 5, .swamp_easy = 0.6,
+    .swamp_secs = 90, .swamp_slow = 1.8, .swamp_fast = 3.5,
+    .lily_float = 5, .lily_warn = 1.5, .lily_under = 2, .frog_reach = 6, .log_chance = 0.35,
     .owl_start = 1,
     .rare_chance = 0.18, .epic_chance = 0.06, .legend_chance = 0.015,
     .rare_mult = 2, .epic_mult = 3, .legend_mult = 5, .letters_per = 3,
@@ -181,7 +186,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -320,7 +325,7 @@ static struct {
 
 // a trip outside
 enum { PLACE_NONE, PLACE_MINE, PLACE_FOREST, PLACE_SWAMP };
-#define MAXTHINGS 12
+#define MAXTHINGS 24
 enum { COMMON, RARE, EPIC, LEGEND };
 // the forest: lane, fast or armoured (type it twice); tail: letters the speakers
 // have done for you, from the end
@@ -344,6 +349,11 @@ static struct {
     int wave, to_spawn, lives, spawned;
     double prep_until, spawn_next;
     struct { int ammo; char word[12]; double next_shot, shot_at; double shot_x; } spk[3];
+    // the swamp: you hop over pads to the far bank, take reed, hop back
+    int fl, fpad, carry; double fx, fo;       // your lane (-1 the near bank, SW_LANES the far one), pad, x on it
+    double lane_v[4], lane_next[4];           // each lane's speed (+ right, - left), next pad
+    struct { int on, rare; double x, back_at; char word[WLEN]; } reeds[5];
+    double splash_at;
 } trip;
 
 static int in_temple;
@@ -963,11 +973,10 @@ static int word_loot(const char *w, int rare) {
 }
 
 // the swamp: a word shows a bit longer the longer it is, then sinks
-static double swamp_show(void) { return (cfg.swamp_show + cfg.swamp_letter * (double)strlen(trip.sw)) * rare_quick(trip.sw_rare); }
-static int swamp_sunk(void) { return trip.sw_on && gclock - trip.sw_born >= swamp_show(); }
 
 static void speaker_word(int k);
 
+static void swamp_start(void);
 static void trip_start(int place) {
     memset(&trip, 0, sizeof trip);
     trip.place = place;
@@ -977,6 +986,7 @@ static void trip_start(int place) {
     trip.started = gclock;
     blen = 0; buf[0] = '\0';
     st.trips++;
+    if (place == PLACE_SWAMP) swamp_start();
     if (place == PLACE_FOREST) {                  // waves: till you fall, or esc
         trip.until = 1e18;
         trip.lives = (int)cfg.lives;
@@ -1148,6 +1158,172 @@ static void forest_tick(double dt) {
     }
 }
 
+// ---------------------------------------------------------------- the swamp
+//
+// A river of four lanes between two banks. Lilies and logs float along, a
+// word on each, lanes going opposite ways. Type a pad in the lane next to
+// you, close enough to the side, and you hop onto it; it carries you. Reed
+// grows on the far bank: type it to take it, then hop back and type "shore"
+// to bring it home. A lily sinks now and then (it shakes first), a log
+// floats off the edge: in the water you lose what you carry, and a life.
+
+#define SW_LANES 4
+enum { P_LILY, P_LOG };
+static int sw_row_far(void) { return TRIP_TOP; }                          // the far bank: 3 rows
+static int sw_row(int lane) { return TRIP_TOP + 3 + (SW_LANES - 1 - lane) * 3; }   // lane 0: nearest you
+static int sw_row_near(void) { return TRIP_TOP + 3 + SW_LANES * 3; }      // your bank
+static int pad_w(const Thing *t) { return (int)strlen(t->word) + (t->kind == P_LOG ? 12 : 4); }
+static double lily_cycle(void) { return cfg.lily_float + cfg.lily_warn + cfg.lily_under; }
+static double lily_t(const Thing *t) { return fmod(gclock - t->born, lily_cycle()); }
+static int pad_under(const Thing *t) { return t->kind == P_LILY && lily_t(t) >= cfg.lily_float + cfg.lily_warn; }
+static int pad_shaking(const Thing *t) { double k = lily_t(t); return t->kind == P_LILY && k >= cfg.lily_float && k < cfg.lily_float + cfg.lily_warn; }
+
+static int word_on_screen(const char *w) {
+    for (int i = 0; i < MAXTHINGS; i++) if (trip.things[i].on && !strcmp(trip.things[i].word, w)) return 1;
+    for (int i = 0; i < 5; i++) if (trip.reeds[i].on && !strcmp(trip.reeds[i].word, w)) return 1;
+    return !strcmp(w, "shore");
+}
+static const char *swamp_word(int maxlen) {
+    for (int tries = 0; tries < 200; tries++) {
+        const char *w = PLANTS[rand() % NPLANTS];
+        if ((int)strlen(w) <= maxlen && !word_on_screen(w)) return w;
+    }
+    return PLANTS[0];
+}
+
+// can you hop there from where you are: the next lane, and not too far to the side
+static int near_x(double x0, double w) { return trip.fx + 4 > x0 - cfg.frog_reach && trip.fx < x0 + w + cfg.frog_reach; }
+static int pad_reachable(const Thing *t) {
+    if (!t->on || pad_under(t) || abs(t->lane - trip.fl) != 1) return 0;
+    return near_x(t->x, pad_w(t));
+}
+static int reed_reachable(int i) {
+    return trip.reeds[i].on && (trip.fl == SW_LANES - 1 || trip.fl == SW_LANES) && near_x(trip.reeds[i].x, (double)strlen(trip.reeds[i].word) + 4);
+}
+
+static Thing *pad_spawn(int lane, double x) {
+    Thing *t = NULL;
+    for (int i = 0; i < MAXTHINGS && !t; i++) if (!trip.things[i].on) t = &trip.things[i];
+    if (!t) return NULL;
+    memset(t, 0, sizeof *t);
+    t->on = 1;
+    t->lane = lane;
+    t->kind = frand(0, 1) < cfg.log_chance ? P_LOG : P_LILY;
+    snprintf(t->word, WLEN, "%s", swamp_word(6));
+    t->born = gclock - frand(0, cfg.lily_float);     // lilies don't all sink together
+    t->x = x == -1e9 ? (trip.lane_v[lane] > 0 ? -pad_w(t) : W) : x;
+    return t;
+}
+
+static void reed_grow(int i) {
+    int slot_w = (W - 4) / 5;
+    snprintf(trip.reeds[i].word, WLEN, "%s", swamp_word(WLEN - 1));
+    trip.reeds[i].rare = roll_rare();
+    trip.reeds[i].x = 2 + i * slot_w + frand(0, slot_w - (double)strlen(trip.reeds[i].word) - 5);
+    trip.reeds[i].on = 1;
+}
+
+static void swamp_start(void) {
+    trip.until = gclock + cfg.swamp_secs;
+    trip.lives = (int)cfg.lives;
+    trip.fl = -1;
+    trip.fx = W / 2;
+    for (int k = 0; k < SW_LANES; k++) {          // fill the river already
+        trip.lane_v[k] = (k % 2 ? 1 : -1) * frand(cfg.swamp_slow, cfg.swamp_fast);
+        for (double x = frand(2, 10); x < W - 6;) {
+            Thing *t = pad_spawn(k, x);
+            if (!t) break;
+            x += pad_w(t) + frand(5, 14);
+        }
+        trip.lane_next[k] = gclock + frand(0.5, 2);
+    }
+    for (int i = 0; i < 5; i++) reed_grow(i);
+}
+
+static void swamp_drown(const char *why) {
+    char p[48];
+    trip.lives--;
+    if (trip.carry) snprintf(p, sizeof p, "%s -%d reed", why, trip.carry);
+    else snprintf(p, sizeof p, "%s", why);
+    pop(p, trip.fx, sw_row(trip.fl < 0 ? 0 : trip.fl > SW_LANES - 1 ? SW_LANES - 1 : trip.fl), -1);
+    trip.carry = 0;
+    trip.fl = -1;
+    trip.fx = W / 2;
+    trip.splash_at = gclock;
+    trip.hit_at = gclock;
+    clear_buf();
+    play(S_HIT, 1);
+    if (trip.lives <= 0) trip_end();
+}
+
+static void swamp_tick(double dt) {
+    for (int k = 0; k < SW_LANES; k++) {          // new pads come in at the edge, with room between
+        if (gclock < trip.lane_next[k]) continue;
+        double v = trip.lane_v[k], edge = v > 0 ? 1e9 : -1e9;
+        for (int i = 0; i < MAXTHINGS; i++) {
+            Thing *t = &trip.things[i];
+            if (!t->on || t->lane != k) continue;
+            if (v > 0) edge = fmin(edge, t->x); else edge = fmax(edge, t->x + pad_w(t));
+        }
+        if ((v > 0 && edge > 6) || (v < 0 && edge < W - 6)) pad_spawn(k, -1e9);
+        trip.lane_next[k] = gclock + frand(1.5, 3.5);
+    }
+    for (int i = 0; i < MAXTHINGS; i++) {
+        Thing *t = &trip.things[i];
+        if (!t->on) continue;
+        t->x += trip.lane_v[t->lane] * dt;
+        if (t->x > W + 2 || t->x + pad_w(t) < -2) { t->on = 0; if (trip.fpad == i && trip.fl == t->lane) trip.fpad = -1; }
+    }
+    for (int i = 0; i < 5; i++) if (!trip.reeds[i].on && gclock >= trip.reeds[i].back_at) reed_grow(i);
+    // you ride your pad: off the edge, or under the water, you're in
+    if (trip.fl >= 0 && trip.fl < SW_LANES) {
+        Thing *t = trip.fpad >= 0 ? &trip.things[trip.fpad] : NULL;
+        if (!t || !t->on) { swamp_drown("splash!"); return; }
+        trip.fx = t->x + trip.fo;
+        if (pad_under(t)) { swamp_drown("the lily sank!"); return; }
+        if (trip.fx < 0 || trip.fx + 4 > W) { swamp_drown("swept away!"); return; }
+    }
+}
+
+static void swamp_hop(int idx) {                   // onto a pad
+    Thing *t = &trip.things[idx];
+    trip.chars += (double)strlen(t->word) + 1;
+    trip.fl = t->lane;
+    trip.fpad = idx;
+    double w = pad_w(t);
+    trip.fo = fmin(fmax(trip.fx - t->x, 0), w - 4);
+    trip.fx = t->x + trip.fo;
+    play(S_CATCH, 0.8 + 0.1 * t->lane);
+}
+
+static void swamp_take(int i) {                     // reed: hop onto the far bank and take it
+    int n = word_loot(trip.reeds[i].word, trip.reeds[i].rare);
+    char p[48];
+    trip.chars += (double)strlen(trip.reeds[i].word) + 1;
+    trip.carry += n;
+    snprintf(p, sizeof p, "+%d reed%s%s: take it home", n, trip.reeds[i].rare ? "  " : "", rare_name(trip.reeds[i].rare));
+    pop(p, trip.reeds[i].x, sw_row_far() + 3, trip.reeds[i].rare);
+    trip.fl = SW_LANES;
+    trip.fx = trip.reeds[i].x;
+    trip.reeds[i].on = 0;
+    trip.reeds[i].back_at = gclock + 4;
+    play(S_CATCH, 1.3);
+}
+
+static void swamp_home(void) {                      // "shore": onto your bank with what you carry
+    trip.chars += 6;
+    trip.fl = -1;
+    if (trip.carry) {
+        char p[40];
+        st.reed += trip.carry;
+        trip.got += trip.carry;
+        snprintf(p, sizeof p, "+%d reed home!", trip.carry);
+        pop(p, trip.fx, sw_row_near() - 1, LEGEND);
+        trip.carry = 0;
+        play(S_CATCH, 1.6);
+    }
+}
+
 static void trip_tick(double dt) {
     if (!trip.place) return;
     if (trip.finished) {
@@ -1185,15 +1361,8 @@ static void trip_tick(double dt) {
                 }
     } else if (trip.place == PLACE_FOREST) {
         forest_tick(dt);
-    } else {                                        // the swamp: a word shows up, sinks, type it from memory
-        if (trip.sw_on && gclock - trip.sw_born > swamp_show() + cfg.swamp_answer) {
-            trip.sw_on = 0; trip.sw_next = gclock + 0.8;
-        }
-        if (!trip.sw_on && gclock >= trip.sw_next) {
-            snprintf(trip.sw, WLEN, "%s", trip_word());
-            trip.sw_rare = roll_rare();
-            trip.sw_on = 1; trip.sw_born = gclock;
-        }
+    } else {
+        swamp_tick(dt);
     }
 }
 
@@ -1217,7 +1386,12 @@ static double bless_cost(int i) { return ceil(bless[i].cost * pow(bless[i].growt
 
 static int each_target(TargetFn f, void *ctx) {
     if (trip.place && !trip.finished) {
-        if (trip.place == PLACE_SWAMP) return swamp_sunk() && f(trip.sw, T_SWAMP, 0, ctx);   // only once it has sunk
+        if (trip.place == PLACE_SWAMP) {          // pads you can hop to, reed you can reach, your bank
+            for (int i = 0; i < MAXTHINGS; i++) if (pad_reachable(&trip.things[i]) && f(trip.things[i].word, T_SWAMP, i, ctx)) return 1;
+            for (int i = 0; i < 5; i++) if (reed_reachable(i) && f(trip.reeds[i].word, T_SWAMP, 100 + i, ctx)) return 1;
+            if (trip.fl == 0 && f("shore", T_SWAMP, 200, ctx)) return 1;
+            return 0;
+        }
         for (int i = 0; i < MAXTHINGS; i++) {
             Thing *t = &trip.things[i];
             if (!t->on) continue;
@@ -1348,9 +1522,9 @@ static void complete(void) {
         break;
     }
     case T_SWAMP:
-        loot(trip.sw, trip.sw_rare, W / 2 - (int)strlen(trip.sw) / 2 - 1, H - 5 - 7);
-        trip.sw_on = 0;
-        trip.sw_next = gclock + 0.6;
+        if (h.idx == 200) swamp_home();
+        else if (h.idx >= 100) swamp_take(h.idx - 100);
+        else swamp_hop(h.idx);
         break;
     case T_PRAY_PLAN: pray_plan(h.idx); break;
     case T_PRAY_BLESS: pray_bless(h.idx); break;
@@ -1396,20 +1570,12 @@ static void key(int ch) {
     if (ch == ' ' && blen == 0) return;
     buf[blen] = (char)ch;
     buf[blen + 1] = '\0';
-    if (trip.place == PLACE_SWAMP && !trip.finished && !swamp_sunk()) { buf[blen] = '\0'; return; }   // wait till it sinks
     if (!any_prefix(buf)) {
         buf[blen] = '\0';
         st.typos++;
         typo_until = gclock + 0.2;
         if (trip.place) play(S_TYPO, 1);
         if (trip.place == PLACE_FOREST) combo_break();
-        if (trip.place == PLACE_SWAMP && !trip.finished) {   // in the swamp a typo is a miss: the word is gone
-            snprintf(trip.missed, WLEN, "%s", trip.sw);
-            trip.missed_at = gclock;
-            trip.sw_on = 0;
-            trip.sw_next = gclock + 1.5;
-            clear_buf();
-        }
         return;
     }
     blen++;
@@ -1425,14 +1591,16 @@ static void key(int ch) {
 // ---------------------------------------------------------------- drawing
 
 enum { C_CLOUD = 1, C_CORN, C_SUN, C_TYPED, C_GOLEM, C_BAT, C_DANGER, C_DIM, C_TYPO, C_ROCK, C_GREEN, C_WATER, C_OWL,
-       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK, B_BEAST_BAD, B_HIT };
+       B_HERO, B_CORN, B_STALK, B_BAT, B_GOLEM, B_POT, B_SOUP, B_OWL, B_BEAST, B_ROCK, B_PLANT, B_SUNK, B_BEAST_BAD, B_HIT, B_LOG, B_BANK, B_WATER };
 #define DIM (COLOR_PAIR(C_DIM) | A_DIM)
 
 static void cell(int y, int x, int ch, attr_t a) {
     if (y < 0 || y >= H || x < 0 || x >= W || y >= MAXROWS || x >= MAXCOLS) return;
-    grid[y][x].ch = ch;
-    grid[y][x].a = a;
-    grid[y][x].dx = draw_dx;
+    Cell *g = &grid[y][x];
+    if (draw_dx != 0 && g->dx == 0) { g->under_ch = g->ch; g->under = g->a; }   // a moving thing over the water: keep the water
+    g->ch = ch;
+    g->a = a;
+    g->dx = draw_dx;
 }
 static void put(int y, int x, const char *s, attr_t a) {      // ASCII
     for (; *s; s++, x++) cell(y, x, (unsigned char)*s, a);
@@ -1718,10 +1886,13 @@ static void thing_at(int y, int x, const char *word, int pair, attr_t word_attr,
 
 static void draw_trip(void) {
     char s[120];
-    int bottom = H - 5;
     double left = trip.until - gclock;
     if (trip.place == PLACE_FOREST) {
         snprintf(s, sizeof s, "the forest   wave %d   wood: %d   %.0f wpm   esc: go home", trip.wave, trip.got, trip_wpm());
+        put(1, 2, s, A_BOLD);
+        for (int i = 0; i < (int)cfg.lives; i++) putu(1, (int)strlen(s) + 4 + 2 * i, "♥", i < trip.lives ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
+    } else if (trip.place == PLACE_SWAMP) {
+        snprintf(s, sizeof s, "the swamp   reed home: %d   carrying: %d   %.0fs   %.0f wpm   esc: go home", trip.got, trip.carry, left > 0 ? left : 0, trip_wpm());
         put(1, 2, s, A_BOLD);
         for (int i = 0; i < (int)cfg.lives; i++) putu(1, (int)strlen(s) + 4 + 2 * i, "♥", i < trip.lives ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
     } else {
@@ -1800,24 +1971,64 @@ static void draw_trip(void) {
             int n = (int)lround(12 * (k > 0 ? k : 0));
             for (int i = 0; i < 12; i++) putu(2, W - 34 + i, i < n ? "█" : "░", i < n ? COLOR_PAIR(C_CORN) : DIM);
         }
-    } else {                                          // a plant shows on the water, then sinks
-        hline_u(bottom - 4, 1, W - 2, "~", COLOR_PAIR(C_WATER) | A_BOLD);
-        if (trip.sw_on) {
-            int n = (int)strlen(trip.sw), x = W / 2 - n / 2 - 1, y = bottom - 7;
-            if (!swamp_sunk()) thing_at(y, x, trip.sw, B_PLANT, A_BOLD | COLOR_PAIR(C_GREEN), trip.sw_rare);
-            else {
-                char sunk[WLEN];
-                for (int i = 0; i < n; i++) sunk[i] = i < blen && !strncmp(trip.sw, buf, (size_t)blen) ? trip.sw[i] : '~';
-                sunk[n] = '\0';
-                put(y + 2, x + 1, sunk, COLOR_PAIR(C_WATER) | A_BOLD);
-                fill_box(y + 4, x, n + 2, 2, B_SUNK, NULL);       // under the water now
-                put(y + 7, W / 2 - 14, "it sank. type it from memory", DIM);
-            }
-        } else if (gclock - trip.missed_at < 1.5 && trip.missed[0]) {   // a typo: what it was
-            char m[64];
-            snprintf(m, sizeof m, "missed: it was \"%s\"", trip.missed);
-            put(bottom - 5, W / 2 - (int)strlen(m) / 2, m, COLOR_PAIR(C_DANGER) | A_BOLD);
+    } else {                                          // the river: banks, lanes of water, pads, you
+        int far = sw_row_far(), near = sw_row_near();
+        fill_box(far, 0, W, 3, B_BANK, NULL);
+        fill_box(near, 0, W, 3, B_BANK, NULL);
+        for (int k = 0; k < SW_LANES; k++)
+            for (int r = 0; r < 3; r++)
+                for (int x = 0; x < W; x++) {         // water, a ripple here and there drifting with the lane
+                    int d = x - (int)(gclock * trip.lane_v[k]);
+                    cell(sw_row(k) + r, x, ((d % 13 + 13) % 13 == (r * 5) % 13) ? '~' : ' ', COLOR_PAIR(B_WATER));
+                }
+        // reed on the far bank
+        for (int i = 0; i < 5; i++) {
+            if (!trip.reeds[i].on) continue;
+            const char *w = trip.reeds[i].word;
+            int n = (int)strlen(w), x = (int)trip.reeds[i].x, can = reed_reachable(i);
+            int mine = can && blen && !strncmp(w, buf, (size_t)blen) ? blen : 0;
+            fill_box(far, x, n + 4, 3, B_PLANT, NULL);
+            if (trip.reeds[i].rare) { fill_box(far, x, n + 4, 1, rare_pair(trip.reeds[i].rare), NULL); putu(far, x + 1, rare_stars(trip.reeds[i].rare), COLOR_PAIR(rare_pair(trip.reeds[i].rare)) | A_BOLD); }
+            for (int c = 0; c < n; c++) { char ch[2] = {w[c], 0}; put(far + 1, x + 2 + c, ch, c < mine ? COLOR_PAIR(B_HIT) | A_BOLD : can ? COLOR_PAIR(B_PLANT) | A_BOLD : COLOR_PAIR(B_PLANT) | A_DIM); }
+            put(far + 2, x + 1, "reed", COLOR_PAIR(B_PLANT) | A_DIM);
         }
+        // the pads: what you can hop to is bright, the rest dim; a lily shakes, then sinks
+        for (int i = 0; i < MAXTHINGS; i++) {
+            Thing *t = &trip.things[i];
+            if (!t->on) continue;
+            int x = (int)floor(t->x), y = sw_row(t->lane), n = (int)strlen(t->word), w = pad_w(t);
+            draw_dx = (float)(t->x - x);
+            if (pad_under(t)) { put(y + 1, x + 1, "~ ~ ~", COLOR_PAIR(C_WATER) | A_BOLD); draw_dx = 0; continue; }
+            int shake = pad_shaking(t) && ((int)(gclock * 8) & 1);
+            int pair = t->kind == P_LOG ? B_LOG : shake ? B_SUNK : B_PLANT;
+            fill_box(y, x, w, 3, pair, NULL);
+            int can = pad_reachable(t), mine = can && blen && !strncmp(t->word, buf, (size_t)blen) ? blen : 0;
+            int wx = x + (w - n) / 2;
+            for (int c = 0; c < n; c++) {
+                char ch[2] = {t->word[c], 0};
+                put(y + 1, wx + c, ch, c < mine ? COLOR_PAIR(B_HIT) | A_BOLD : can ? COLOR_PAIR(pair) | A_BOLD : COLOR_PAIR(pair) | A_DIM);
+            }
+            if (pad_shaking(t)) put(y + 2, x + 1, "!", COLOR_PAIR(pair) | A_BOLD);
+            draw_dx = 0;
+        }
+        // your bank: "shore" when you can hop back
+        {
+            int can = trip.fl == 0, mine = can && blen && !strncmp("shore", buf, (size_t)blen) ? blen : 0;
+            int x = (int)trip.fx - 1;
+            if (can)
+                for (int c = 0; c < 5; c++) { char ch[2] = {"shore"[c], 0}; put(near + 1, x + c, ch, c < mine ? COLOR_PAIR(B_HIT) | A_BOLD : COLOR_PAIR(B_BANK) | A_BOLD); }
+        }
+        // you: a green box on top of where you stand
+        if (!trip.finished) {
+            int y = trip.fl < 0 ? near : trip.fl >= SW_LANES ? far : sw_row(trip.fl);
+            int x = (int)floor(trip.fx);
+            draw_dx = (float)(trip.fx - x);
+            fill_box(y, x, 4, 1, gclock - trip.splash_at < 0.8 ? B_BEAST_BAD : B_HERO, "you");
+            if (trip.carry) { char c[16]; snprintf(c, sizeof c, "%d", trip.carry); fill_box(y, x + 4, (int)strlen(c), 1, B_CORN, c); }
+            draw_dx = 0;
+        }
+        if (trip.fl == SW_LANES && !trip.finished) put(near + 3, 2, "now hop back over the river and type shore", COLOR_PAIR(C_CORN) | A_BOLD);
+        else if (trip.fl == -1 && !trip.carry && !trip.finished) put(near + 3, 2, "hop over the river to the reed: type a bright pad next to you", DIM);
     }
     for (int i = 0; i < 8; i++) {                    // what you just got, floating up
         double k = gclock - trip.pops[i].at;
@@ -1848,6 +2059,7 @@ static void draw(void) {
                               : "a d: walk  ·  space: jump  ·  s: down  ·  1 2 3: recipe  ·  e: cook  ·  enter: a command";
     if (piano.on) { draw_piano(); hint = "the piano"; }
     else if (trip.place) { draw_trip(); hint = trip.place == PLACE_FOREST ? "type the animals  ·  [armoured]: twice  ·  reload words fill the speakers  ·  esc: home"
+                                                                             : trip.place == PLACE_SWAMP ? "type a bright pad: hop  ·  reed on the far bank  ·  shore: home  ·  esc"
                                                                              : "type the words  ·  esc: go home"; }
     else if (in_temple) { draw_temple(); hint = "type a name  ·  esc: go home"; }
     else {
@@ -1969,6 +2181,9 @@ static void screen_open(void) {
     set_pair(B_SUNK, (Color){220, 230, 250, 255}, (Color){40, 70, 140, 255}, 1);
     set_pair(B_BEAST_BAD, (Color){250, 240, 240, 255}, (Color){170, 45, 40, 255}, 1);
     set_pair(B_HIT, ink, (Color){130, 230, 110, 255}, 1);
+    set_pair(B_LOG, (Color){250, 235, 210, 255}, (Color){125, 85, 50, 255}, 1);
+    set_pair(B_BANK, (Color){200, 220, 180, 255}, (Color){45, 75, 40, 255}, 1);
+    set_pair(B_WATER, (Color){90, 130, 190, 255}, (Color){24, 44, 78, 255}, 1);
     screen_size();
     sound_open();
 }
@@ -1993,38 +2208,46 @@ static void read_keys(void) {
     if (ctrl && (pressed(KEY_MINUS) || pressed(KEY_KP_SUBTRACT))) zoom(-2);
 }
 
+static void paint_cell(int x, int y, int ch, attr_t at, float dx) {
+    int p = (int)(at & 0xff);
+    Color fg = pal[p].fg, bg = pal[p].bg;
+    int has_bg = pal[p].has_bg;
+    if (at & A_REVERSE) { Color t = fg; fg = has_bg ? bg : SCREEN_BG; bg = t; has_bg = 1; }
+    if (at & A_DIM) fg.a = 130;
+    if ((at & A_BOLD) && !has_bg) { fg.r = (unsigned char)(fg.r + (255 - fg.r) / 5); fg.g = (unsigned char)(fg.g + (255 - fg.g) / 5); fg.b = (unsigned char)(fg.b + (255 - fg.b) / 5); }
+    float px = (x + dx) * cell_w, py = y * cell_h;
+    float x0 = floorf(px), y0 = floorf(py), x1 = floorf(px + cell_w), y1 = floorf(py + cell_h);
+    Rectangle r = {x0, y0, x1 - x0, y1 - y0};   // edge to edge: no gaps, no overlaps
+    if (has_bg) DrawRectangleRec(r, bg);
+    if (!ch || ch == ' ') return;
+    switch (ch) {                                  // blocks: rectangles, no gaps
+    case 0x2588: DrawRectangleRec(r, fg); return;
+    case 0x2580: DrawRectangleRec((Rectangle){r.x, r.y, r.width, floorf(r.height / 2)}, fg); return;
+    case 0x2584: DrawRectangleRec((Rectangle){r.x, r.y + floorf(r.height / 2), r.width, r.height - floorf(r.height / 2)}, fg); return;
+    case 0x258C: DrawRectangleRec((Rectangle){r.x, r.y, floorf(r.width / 2), r.height}, fg); return;
+    case 0x2590: DrawRectangleRec((Rectangle){r.x + floorf(r.width / 2), r.y, r.width - floorf(r.width / 2), r.height}, fg); return;
+    case 0x2591: fg.a = fg.a / 4; DrawRectangleRec(r, fg); return;
+    case 0x2592: fg.a = fg.a / 2; DrawRectangleRec(r, fg); return;
+    case 0x2593: fg.a = fg.a * 3 / 4; DrawRectangleRec(r, fg); return;
+    }
+    Font *f = (at & A_BOLD) && font_bold.texture.id ? &font_bold : &font;
+    DrawTextCodepoint(*f, ch, (Vector2){px, py + (cell_h - font_px) / 2}, font_px, fg);
+    if (at & A_UNDERLINE) DrawRectangle((int)px, (int)(py + cell_h - 2), (int)ceilf(cell_w), 2, fg);
+}
+
+// two passes: the still cells (and what lies under moving ones), then the moving cells on top
 static void screen_paint(void) {
     BeginDrawing();
     ClearBackground(SCREEN_BG);
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             Cell *c = &grid[y][x];
-            int p = (int)(c->a & 0xff);
-            Color fg = pal[p].fg, bg = pal[p].bg;
-            int has_bg = pal[p].has_bg;
-            if (c->a & A_REVERSE) { Color t = fg; fg = has_bg ? bg : SCREEN_BG; bg = t; has_bg = 1; }
-            if (c->a & A_DIM) fg.a = 130;
-            if ((c->a & A_BOLD) && !has_bg) { fg.r = (unsigned char)(fg.r + (255 - fg.r) / 5); fg.g = (unsigned char)(fg.g + (255 - fg.g) / 5); fg.b = (unsigned char)(fg.b + (255 - fg.b) / 5); }
-            float px = (x + c->dx) * cell_w, py = y * cell_h;
-            float x0 = floorf(px), y0 = floorf(py), x1 = floorf(px + cell_w), y1 = floorf(py + cell_h);
-            Rectangle r = {x0, y0, x1 - x0, y1 - y0};   // edge to edge: no gaps, no overlaps
-            if (has_bg) DrawRectangleRec(r, bg);
-            int ch = c->ch;
-            if (!ch || ch == ' ') continue;
-            switch (ch) {                              // blocks: rectangles, no gaps
-            case 0x2588: DrawRectangleRec(r, fg); continue;
-            case 0x2580: DrawRectangleRec((Rectangle){r.x, r.y, r.width, floorf(r.height / 2)}, fg); continue;
-            case 0x2584: DrawRectangleRec((Rectangle){r.x, r.y + floorf(r.height / 2), r.width, r.height - floorf(r.height / 2)}, fg); continue;
-            case 0x258C: DrawRectangleRec((Rectangle){r.x, r.y, floorf(r.width / 2), r.height}, fg); continue;
-            case 0x2590: DrawRectangleRec((Rectangle){r.x + floorf(r.width / 2), r.y, r.width - floorf(r.width / 2), r.height}, fg); continue;
-            case 0x2591: fg.a = fg.a / 4; DrawRectangleRec(r, fg); continue;
-            case 0x2592: fg.a = fg.a / 2; DrawRectangleRec(r, fg); continue;
-            case 0x2593: fg.a = fg.a * 3 / 4; DrawRectangleRec(r, fg); continue;
-            }
-            Font *f = (c->a & A_BOLD) && font_bold.texture.id ? &font_bold : &font;
-            DrawTextCodepoint(*f, ch, (Vector2){px, py + (cell_h - font_px) / 2}, font_px, fg);
-            if (c->a & A_UNDERLINE) DrawRectangle((int)px, (int)(py + cell_h - 2), (int)ceilf(cell_w), 2, fg);
+            if (c->dx == 0) paint_cell(x, y, c->ch, c->a, 0);
+            else paint_cell(x, y, c->under_ch, c->under, 0);
         }
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            if (grid[y][x].dx != 0) paint_cell(x, y, grid[y][x].ch, grid[y][x].a, grid[y][x].dx);
     if (cursor_x >= 0 && fmod(GetTime(), 1.0) < 0.6)   // a blinking cursor
         DrawRectangle((int)(cursor_x * cell_w), (int)(cursor_y * cell_h + 2), 2, (int)cell_h - 4, TEXT_FG);
     EndDrawing();
