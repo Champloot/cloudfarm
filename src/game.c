@@ -40,37 +40,31 @@ static void say(const char *fmt, ...) {
     msg_until = gclock + 4;
 }
 
-// ---------------------------------------------------------------- kinds and combos
+// ---------------------------------------------------------------- combos
 //
 // Only typing takes an animal out of the chain. What you type in a row,
 // quickly (each word within COMBO_SECS of the last, no typo between), can
-// make a combo:
-//   three of a kind: a pack of beasts, a flock of birds, a school of fish,
-//   a swarm of bugs, a nest of others - each does something;
-//   a secret: animals that belong together - a fable, a rhyme. You find
-//   them by knowing, or by chance; found ones go in your book.
+// make a combo. Six of them:
+//   three orange in a row, three blue in a row (grey ones are nothing);
+//   three birds in a row, three fish in a row (you know them by the word);
+//   two secrets: animals that belong together, in your book once found.
 
-static const char *const KIND_NAME[NKINDS] = {"beasts", "birds", "fish", "bugs", "others"};
-static int kind_pair(int k) { return k == K_BIRD ? B_BLUE : k == K_FISH ? B_GREY : k == K_BUG ? B_GREEN : k == K_OTHER ? B_PURPLE : B_ORANGE; }
+enum { CL_ORANGE, CL_BLUE, CL_GREY, NCOLOURS };
+static int colour_pair(int c) { return c == CL_ORANGE ? B_ORANGE : c == CL_BLUE ? B_BLUE : B_GREY; }
 
-enum { E_STOP, E_SLOW, E_BACK, E_FRONT, E_KIND, E_ROW };
-typedef struct { const char *name, *what; int effect; double arg; } Effect;
-static const Effect TRIPLES[NKINDS] = {         // three of a kind in a row
-    {"a pack", "the chain rolls back", E_BACK, 1.5},
-    {"a flock", "the chain stands still", E_STOP, 2},
-    {"a school", "the chain goes slow", E_SLOW, 4},
-    {"a swarm", "the two nearest your house are gone", E_FRONT, 2},
-    {"a nest", "the chain stands still", E_STOP, 2},
+enum { E_STOP, E_SLOW, E_BACK, E_FRONT };
+typedef struct { const char *name, *what; int by_colour, which, effect; double arg; } Run;   // three in a row
+static const Run RUNS[] = {
+    {"three orange", "the two nearest your house are gone", 1, CL_ORANGE, E_FRONT, 2},
+    {"three blue", "the chain rolls back", 1, CL_BLUE, E_BACK, 1.5},
+    {"a flock of birds", "the chain stands still", 0, K_BIRD, E_STOP, 2.5},
+    {"a school of fish", "the chain goes slow", 0, K_FISH, E_SLOW, 5},
 };
+#define NRUNS ((int)(sizeof RUNS / sizeof *RUNS))
 typedef struct { const char *name, *what; const char *members[6]; int effect; double arg; } Combo;
 static const Combo COMBOS[] = {
-    {"the swan, the crayfish and the pike", "they pull three ways: the chain stands still", {"swan", "crayfish", "pike"}, E_STOP, 5},
     {"the crow and the fox", "the fox gets the cheese: the three nearest your house are gone", {"crow", "fox"}, E_FRONT, 3},
     {"the tortoise and the hare", "slow and steady: the chain goes at half speed", {"tortoise", "hare"}, E_SLOW, 8},
-    {"the ant and the grasshopper", "winter comes: every bug on the path is gone", {"ant", "grasshopper"}, E_KIND, K_BUG},
-    {"the owl and the pussy-cat", "they sail away: the chain rolls back", {"owl", "cat"}, E_BACK, 3},
-    {"the lion and the mouse", "the mouse gnaws the net: the five nearest your house are gone", {"lion", "mouse"}, E_FRONT, 5},
-    {"the old lady who swallowed a fly", "she swallows the whole front row", {"fly", "spider", "bird", "cat", "dog"}, E_ROW, 0},
 };
 #define NCOMBOS ((int)(sizeof COMBOS / sizeof *COMBOS))
 #define COMBO_SECS 3.5
@@ -87,9 +81,9 @@ static int found_count(void) { int n = 0; for (int i = 0; i < NCOMBOS; i++) n +=
 
 typedef struct { const char *title, *hint; int count; double speed, intro, combo_chance; } Level;
 static const Level LEVELS[] = {
-    {"the path", "type an animal to take it out of the chain. three of a kind in a row, quickly, do something.",
+    {"the path", "type an animal to take it out. three in a row, quickly: orange, blue, birds or fish - a combo.",
      30, 2.5, 0.3, 0.15},
-    {"faster", "some animals belong together: type them one after another and see. found ones go in your book.",
+    {"faster", "two pairs of animals belong together, like in a fable: type them one after the other. found ones go in your book.",
      45, 3.2, 0.35, 0.2},
     {"faster still", "a gap stops everything in front of it, until the back closes it.",
      60, 4.0, 0.4, 0.2},
@@ -101,7 +95,7 @@ static int solved[32];                 // saved
 
 #define MAXB 96
 #define CONNECT 2                      // a path's turn down to the next row, in columns
-typedef struct { int on, len, kind; double s; char word[WLEN]; } Bead;   // s: its front, along the path
+typedef struct { int on, len, kind, colour; double s; char word[WLEN]; } Bead;   // s: its front, along the path
 
 enum { PLAY, WON, LOST };
 static struct {
@@ -109,7 +103,7 @@ static struct {
     Bead b[MAXB]; int n;               // front (nearest your house) first
     int spawned, caught, gone, combos;
     double stop_until, slow_until, back_until, back_speed;
-    struct { int animal; double at; } typed[8]; int nt;   // what you typed in a row
+    struct { int animal, colour; double at; } typed[8]; int nt;   // what you typed in a row
     const char *pending[8]; int npend;  // animals that come next (a secret slipped in)
     char flash[120]; double flash_at;   // the last combo, big
 } g;
@@ -167,6 +161,8 @@ static void spawn(double front) {                  // a new one at the back
     b->on = 1;
     b->len = (int)strlen(w) + 2;
     b->kind = ai >= 0 ? ANIMALS[ai].kind : K_BEAST;
+    double r = frand_();
+    b->colour = r < 0.3 ? CL_ORANGE : r < 0.6 ? CL_BLUE : CL_GREY;
     b->s = front;
     g.spawned++;
 }
@@ -187,12 +183,6 @@ static void effect(int e, double arg) {
     case E_SLOW: g.slow_until = fmax(g.slow_until, gclock + arg); break;
     case E_BACK: g.back_until = gclock + arg; g.back_speed = 2.5 * L->speed; break;
     case E_FRONT: for (int i = 0; i < g.n && i < (int)arg; i++) { g.b[i].on = 0; g.gone++; } break;
-    case E_KIND: for (int i = 0; i < g.n; i++) if (g.b[i].kind == (int)arg) { g.b[i].on = 0; g.gone++; } break;
-    case E_ROW: {
-        int r = g.n ? bead_row(&g.b[0]) : -1;
-        for (int i = 0; i < g.n; i++) if (bead_row(&g.b[i]) == r) { g.b[i].on = 0; g.gone++; }
-        break;
-    }
     }
     compact();
 }
@@ -219,16 +209,19 @@ static void check_combo(void) {
         effect(COMBOS[c].effect, COMBOS[c].arg);
         return;
     }
-    if (g.nt >= 3) {                               // three of a kind
-        int k = ANIMALS[g.typed[g.nt - 1].animal].kind;
-        if (ANIMALS[g.typed[g.nt - 2].animal].kind == k && ANIMALS[g.typed[g.nt - 3].animal].kind == k) {
-            snprintf(g.flash, sizeof g.flash, "%s of %s! %s", TRIPLES[k].name, KIND_NAME[k], TRIPLES[k].what);
-            g.flash_at = gclock;
-            g.combos++;
-            g.nt = 0;
-            play(S_CATCH, 1.3);
-            effect(TRIPLES[k].effect, TRIPLES[k].arg);
-        }
+    if (g.nt < 3) return;                          // three in a row: of a colour, or of a kind
+    for (int r = 0; r < NRUNS; r++) {
+        int all = 1;
+        for (int k = g.nt - 3; k < g.nt; k++)
+            all &= RUNS[r].by_colour ? g.typed[k].colour == RUNS[r].which : ANIMALS[g.typed[k].animal].kind == RUNS[r].which;
+        if (!all) continue;
+        snprintf(g.flash, sizeof g.flash, "%s! %s", RUNS[r].name, RUNS[r].what);
+        g.flash_at = gclock;
+        g.combos++;
+        g.nt = 0;
+        play(S_CATCH, 1.3);
+        effect(RUNS[r].effect, RUNS[r].arg);
+        return;
     }
 }
 
@@ -307,6 +300,7 @@ static void act(int kind, int arg) {
         if (g.nt && gclock - g.typed[g.nt - 1].at > COMBO_SECS) g.nt = 0;
         if (g.nt == 8) { memmove(g.typed, g.typed + 1, sizeof g.typed[0] * 7); g.nt = 7; }
         g.typed[g.nt].animal = ai >= 0 ? ai : 0;
+        g.typed[g.nt].colour = g.b[arg].colour;
         g.typed[g.nt].at = gclock;
         g.nt++;
         g.b[arg].on = 0;
@@ -368,17 +362,16 @@ static void draw_book(void) {
             put(y + 1, 8, m, A_BOLD);
             put(y + 1, 10 + (int)strlen(m), COMBOS[c].what, DIM);
         } else {
-            snprintf(s, sizeof s, "? %d animals that belong together", combo_size(&COMBOS[c]));
+            snprintf(s, sizeof s, "? %d animals that belong together - a fable", combo_size(&COMBOS[c]));
             put(y, 6, s, DIM);
         }
         y += found[c] ? 3 : 2;
     }
     y += 1;
-    put(y++, 4, "three of a kind in a row, quickly:", A_BOLD);
-    for (int k = 0; k < NKINDS; k++) {
-        fill_box(y, 6, 8, 1, kind_pair(k), KIND_NAME[k]);
-        snprintf(s, sizeof s, "%s: %s", TRIPLES[k].name, TRIPLES[k].what);
-        put(y++, 16, s, DIM);
+    put(y++, 4, "three in a row, quickly:", A_BOLD);
+    for (int r = 0; r < NRUNS; r++) {
+        snprintf(s, sizeof s, "%s: %s", RUNS[r].name, RUNS[r].what);
+        put(y++, 6, s, DIM);
     }
 }
 
@@ -416,7 +409,7 @@ static void draw(void) {
         int row = bead_row(b);
         double ub = back_of(b) - row * per, uf = b->s - row * per;
         double fl = row % 2 == 0 ? path_x0() + ub : path_x1() - uf + 1;   // its left edge, in columns
-        int left = (int)floor(fl), y = top + row * 2, pair = kind_pair(b->kind), n = (int)strlen(b->word);
+        int left = (int)floor(fl), y = top + row * 2, pair = colour_pair(b->colour), n = (int)strlen(b->word);
         draw_dx = (float)(fl - left);
         for (int c = 0; c < b->len - 1; c++)       // a gap of one between them
             if (left + c >= path_x0() && left + c <= path_x1()) cell(y, left + c, ' ', COLOR_PAIR(pair));
@@ -436,7 +429,7 @@ static void draw(void) {
     x = 12;
     for (int k = 0; k < g.nt; k++) {
         const Animal *a = &ANIMALS[g.typed[k].animal];
-        fill_box(y, x, (int)strlen(a->word) + 2, 1, kind_pair(a->kind), a->word);
+        fill_box(y, x, (int)strlen(a->word) + 2, 1, colour_pair(g.typed[k].colour), a->word);
         x += (int)strlen(a->word) + 3;
     }
     if (g.nt) {
@@ -459,10 +452,14 @@ static void draw(void) {
             }
             if (all) { snprintf(s, sizeof s, "on the path: %s", COMBOS[c].name); put(y + 1, 2, s, COLOR_PAIR(C_MANA) | A_BOLD); break; }
         }
-    {                                              // the kinds
+    {                                              // the combos you can always make
         int lx = 2;
-        for (int k = 0; k < NKINDS; k++) { fill_box(y + 2, lx, 8, 1, kind_pair(k), KIND_NAME[k]); lx += 9; }
-        put(y + 2, lx + 1, "three of a kind in a row, quickly: a combo", DIM);
+        put(y + 2, lx, "three in a row, quickly:", DIM);
+        lx += 25;
+        fill_box(y + 2, lx, 8, 1, B_ORANGE, "orange"); lx += 9;
+        fill_box(y + 2, lx, 6, 1, B_BLUE, "blue"); lx += 8;
+        put(y + 2, lx, "birds  fish", A_BOLD); lx += 13;
+        put(y + 2, lx, "and two secrets", COLOR_PAIR(C_GOLD));
     }
     if (msg[0] && g.state != PLAY) put(y + 3, 2, msg, g.state == LOST ? COLOR_PAIR(C_DANGER) | A_BOLD : COLOR_PAIR(C_GOLD) | A_BOLD);
     if (g.state != PLAY)
