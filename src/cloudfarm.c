@@ -98,7 +98,7 @@ static struct {
     double lives, wave_prep, speaker_ammo, speaker_every;   // waves: hearts, seconds to get ready; (speakers: unused)
     double acorns_start, wall_cost, trap_cost, mud_cost, wind_cost;   // the forest: acorns you get, what towers cost
     double wall_secs, mud_mult, wind_every, wind_push;   // a wall holds them this long; mud: x speed; wind: every s, columns back
-    double dark_frac;                     // the far side of the lanes is dark: letters show one by one as they come
+    double dark_frac, dark_every;         // a dark wave (every dark_every-th): the far side is dark, letters show one by one
     double fast_mult, armor_mult;         // x the speed of a fast one, of an armoured one
     // other
     double goal, autosave_secs, speed;
@@ -114,7 +114,7 @@ static struct {
     .piano_boost = 1, .piano_decay = 1, .piano_hit = 3, .note_speed = 20, .note_every = 0.7, .note_lead = 3,
     .trip_secs = 40,
     .mine_every = 1.35, .mine_life = 6.4, .mine_max = 4,
-    .forest_every = 1.2, .forest_slow = 2.5, .forest_fast = 4.5, .owl_chance = 0.08,
+    .forest_every = 1.2, .forest_slow = 3.5, .forest_fast = 6, .owl_chance = 0.08,
     .swamp_show = 1.2, .swamp_letter = 0.15, .swamp_answer = 5, .swamp_easy = 0.6,
     .swamp_secs = 90, .swamp_slow = 1.8, .swamp_fast = 3.5,
     .lily_float = 5, .lily_warn = 1.5, .lily_under = 2, .frog_reach = 6, .log_chance = 0.35,
@@ -125,7 +125,7 @@ static struct {
     .combo_step = 0.25, .combo_max = 3, .combo_secs = 4, .volume = 0.5,
     .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1,
     .acorns_start = 5, .wall_cost = 3, .trap_cost = 4, .mud_cost = 5, .wind_cost = 6,
-    .wall_secs = 6, .mud_mult = 0.55, .wind_every = 5, .wind_push = 12, .dark_frac = 0.4, .fast_mult = 1.6, .armor_mult = 0.6,
+    .wall_secs = 6, .mud_mult = 0.75, .wind_every = 5, .wind_push = 12, .dark_frac = 0.4, .dark_every = 5, .fast_mult = 1.6, .armor_mult = 0.6,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -191,7 +191,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(dark_every), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -362,6 +362,7 @@ static struct {
     double prep_until, spawn_next;
     struct { int type; double hp, next, fired_at; } tw[3][2];   // towers: two places in each lane
     int acorns;
+    int dark;                                 // this wave is a dark one
     // the swamp: you hop over pads to the far bank, take reed, hop back
     int fl, fpad, carry; double fx, fo;       // your lane (-1 the near bank, SW_LANES the far one), pad, x on it
     double lane_v[4], lane_next[4];           // each lane's speed (+ right, - left), next pad
@@ -1045,10 +1046,10 @@ static int has_tower(int k, int type) { return trip.tw[k][0].type == type || tri
 static int dark_x(void) { return (int)(W - (W - FENCE_X) * cfg.dark_frac); }
 static int letters_seen(const Thing *t) {          // out of the dark: how many letters show
     int n = (int)strlen(t->word);
-    if (cfg.dark_frac <= 0) return n;
-    double full_x = dark_x() - (W - FENCE_X) * 0.12;          // all of it shows a little after it leaves the dark
+    if (!trip.dark || cfg.dark_frac <= 0) return n;
+    double full_x = dark_x() - (n + 4);                       // all of it shows once the whole box is out of the dark
     double k = (W - 1 - t->x) / fmax(1, W - 1 - full_x);
-    int seen = 1 + (int)floor((n - 1) * k);                   // the first letter from the start
+    int seen = 1 + (int)floor((n - 1) * k + 1e-9);            // the first letter from the start
     return seen < 1 ? 1 : seen > n ? n : seen;
 }
 static int letter_shows(const Thing *t, int c) {
@@ -1148,6 +1149,7 @@ static void forest_tick(double dt) {
         if (gclock < trip.prep_until) return;
         trip.prep_until = 0;
         trip.wave++;
+        trip.dark = cfg.dark_every > 0 && trip.wave % (int)cfg.dark_every == 0;   // now and then: a dark wave
         trip.to_spawn = 3 + 2 * trip.wave;
         trip.spawn_next = gclock;
     }
@@ -1164,6 +1166,7 @@ static void forest_tick(double dt) {
         snprintf(s, sizeof s, "wave %d done! +%d wood +2 acorns", trip.wave, bonus);
         pop(s, W / 2 - 14, H / 2 - 2, LEGEND);
         trip.prep_until = gclock + cfg.wave_prep;
+        trip.dark = 0;
         return;
     }
     // wind: every few seconds the front one in the lane is blown back
@@ -1970,7 +1973,7 @@ static void draw_trip(void) {
             thing_at((int)t->y, (int)t->x, t->word, B_ROCK, fading ? DIM : A_BOLD, t->rare);
         }
     } else if (trip.place == PLACE_FOREST) {          // three lanes, your towers at the start of each
-        int hurt = gclock - trip.hit_at < 0.6, dx0 = dark_x();
+        int hurt = gclock - trip.hit_at < 0.6, dx0 = trip.dark ? dark_x() : W;
         for (int k = 0; k < 3; k++) {
             int y = lane_y(k);
             for (int r = 0; r < 3; r++)                  // the dark on the far side
@@ -2055,8 +2058,9 @@ static void draw_trip(void) {
             put(y + 2, 2, "type a tower and a lane: mud 2", DIM);
         }
         if (trip.prep_until && !trip.finished) {
-            char p[64];
-            snprintf(p, sizeof p, "wave %d in %.0f s: put in towers", trip.wave + 1, ceil(trip.prep_until - gclock));
+            char p[128];
+            int next = trip.wave + 1, dark = cfg.dark_every > 0 && next % (int)cfg.dark_every == 0;
+            snprintf(p, sizeof p, "wave %d in %.0f s: %s", next, ceil(trip.prep_until - gclock), dark ? "a dark wave! words come out of the dark letter by letter" : "put in towers");
             put(TRIP_TOP, W / 2 - (int)strlen(p) / 2, p, COLOR_PAIR(C_SUN) | A_BOLD);
         }
         // the combo: x loot, and how long it lasts
