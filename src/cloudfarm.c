@@ -98,7 +98,8 @@ static struct {
     double lives, wave_prep, speaker_ammo, speaker_every;   // waves: hearts, seconds to get ready; (speakers: unused)
     double acorns_start, wall_cost, trap_cost, mud_cost, wind_cost;   // the forest: acorns you get, what towers cost
     double wall_secs, mud_mult, wind_every, wind_push;   // a wall holds them this long; mud: x speed; wind: every s, columns back
-    double dark_frac, dark_every;         // a dark wave (every dark_every-th): the far side is dark, letters show one by one
+    double dark_frac, dark_every;
+    double pace_target, pace_gain, pace_loss, pace_min, pace_max;   // the forest keeps up with you: see forest_pace         // a dark wave (every dark_every-th): the far side is dark, letters show one by one
     double fast_mult, armor_mult;         // x the speed of a fast one, of an armoured one
     // other
     double goal, autosave_secs, speed;
@@ -125,7 +126,8 @@ static struct {
     .combo_step = 0.25, .combo_max = 3, .combo_secs = 4, .volume = 0.5,
     .lives = 3, .wave_prep = 6, .speaker_ammo = 5, .speaker_every = 1,
     .acorns_start = 5, .wall_cost = 3, .trap_cost = 4, .mud_cost = 5, .wind_cost = 6,
-    .wall_secs = 6, .mud_mult = 0.75, .wind_every = 5, .wind_push = 12, .dark_frac = 0.4, .dark_every = 5, .fast_mult = 1.6, .armor_mult = 0.6,
+    .wall_secs = 6, .mud_mult = 0.75, .wind_every = 5, .wind_push = 12, .dark_frac = 0.4, .dark_every = 5,
+    .pace_target = 0.45, .pace_gain = 0.25, .pace_loss = 0.8, .pace_min = 0.5, .pace_max = 6, .fast_mult = 1.6, .armor_mult = 0.6,
     .goal = 10000, .autosave_secs = 30, .speed = 1,
 };
 
@@ -191,7 +193,7 @@ static void cfg_set(const char *key, double v) {
         K(bat_max), K(bat_fly), K(owl_scare), K(golem_batch), K(golem_cook), K(golem_quality), K(backpack_add),
         K(piano_boost), K(piano_decay), K(piano_hit), K(note_speed), K(note_every), K(note_lead),
         K(trip_secs), K(mine_every), K(mine_life), K(mine_max), K(forest_every), K(forest_slow),
-        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(dark_every), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
+        K(forest_fast), K(owl_chance), K(swamp_show), K(swamp_letter), K(swamp_answer), K(swamp_easy), K(swamp_secs), K(swamp_slow), K(swamp_fast), K(lily_float), K(lily_warn), K(lily_under), K(frog_reach), K(log_chance), K(owl_start), K(rare_chance), K(epic_chance), K(legend_chance), K(rare_mult), K(epic_mult), K(legend_mult), K(letters_per), K(forest_danger), K(hit_loss), K(stun_secs), K(letter_slow), K(combo_step), K(combo_max), K(combo_secs), K(volume), K(lives), K(wave_prep), K(speaker_ammo), K(speaker_every), K(acorns_start), K(wall_cost), K(trap_cost), K(mud_cost), K(wind_cost), K(wall_secs), K(mud_mult), K(wind_every), K(wind_push), K(dark_frac), K(dark_every), K(pace_target), K(pace_gain), K(pace_loss), K(pace_min), K(pace_max), K(fast_mult), K(armor_mult), K(goal), K(autosave_secs), K(speed),
 #undef K
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -286,6 +288,7 @@ static struct {
     double best_wpm[4];           // by place
     int best_streak[4];
     int best_wave;                // the forest
+    double pace;                  // the forest: the pace you held last time
 } st;
 
 typedef struct { double grown; double need; int ripe; } Stalk;
@@ -363,6 +366,7 @@ static struct {
     struct { int type; double hp, next, fired_at; } tw[3][2];   // towers: two places in each lane
     int acorns;
     int dark;                                 // this wave is a dark one
+    double pace, pace_peak;                   // x speed and how often they come: it follows you
     // the swamp: you hop over pads to the far bank, take reed, hop back
     int fl, fpad, carry; double fx, fo;       // your lane (-1 the near bank, SW_LANES the far one), pad, x on it
     double lane_v[4], lane_next[4];           // each lane's speed (+ right, - left), next pad
@@ -495,6 +499,7 @@ static void save(void) {
     fprintf(f, "dish %d\n", st.recipe);
     for (int i = 1; i < 4; i++) fprintf(f, "best %d %.1f %d\n", i, st.best_wpm[i], st.best_streak[i]);
     fprintf(f, "bestwave %d\n", st.best_wave);
+    fprintf(f, "pace %.3f\n", st.pace);
     fprintf(f, "font %d\n", font_px);
     if (fclose(f) == 0) rename(tmp, save_path);
 }
@@ -536,6 +541,7 @@ static void load(void) {
         L("scared", st.scared) = (long)v; L("trips", st.trips) = (long)v; L("typos", st.typos) = (long)v;
         L("time", st.time) = v;
         L("bestwave", st.best_wave) = (int)v;
+        L("pace", st.pace) = v;
         L("font", font_px) = (int)v;
         L("dish", st.recipe) = v >= 0 && v < NRECIPES ? (int)v : 0;
 #undef L
@@ -1005,6 +1011,8 @@ static void trip_start(int place) {
         trip.lives = (int)cfg.lives;
         trip.prep_until = gclock + cfg.wave_prep + 2;
         trip.acorns = (int)cfg.acorns_start;
+        trip.pace = fmax(cfg.pace_min, (st.pace > 0 ? st.pace : 1) * 0.8);   // a bit under where you were
+        trip.pace_peak = trip.pace;
     }
 }
 
@@ -1020,6 +1028,7 @@ static void trip_end(void) {
     if (trip.chars > 0 && w > st.best_wpm[trip.place]) { st.best_wpm[trip.place] = w; trip.record = 1; }
     if (trip.best_streak > st.best_streak[trip.place]) st.best_streak[trip.place] = trip.best_streak;
     if (trip.place == PLACE_FOREST && waves_held() > st.best_wave) { st.best_wave = waves_held(); trip.record |= 2; }
+    if (trip.place == PLACE_FOREST && trip.pace_peak > 0) st.pace = trip.pace_peak * 0.9;
 }
 
 // ---------------------------------------------------------------- the forest
@@ -1065,6 +1074,18 @@ static void pop(const char *text, double x, double y, int rare) {
     trip.pops[k].x = x; trip.pops[k].y = y; trip.pops[k].at = gclock; trip.pops[k].rare = rare;
 }
 
+// The pace follows you: catch them far off and it goes up (they come faster
+// and more often), catch them close and it eases off, let one through and
+// it drops. It aims at catches about pace_target of the way along the lane.
+static void forest_pace(double k) {
+    trip.pace = fmin(cfg.pace_max, fmax(cfg.pace_min, trip.pace * k));
+    if (trip.pace > trip.pace_peak) trip.pace_peak = trip.pace;
+}
+static void pace_after_catch(const Thing *t) {
+    double left = (t->x - FENCE_X) / (double)(W - FENCE_X);   // 1: caught as it came in, 0: at the fence
+    forest_pace(1 + cfg.pace_gain * (left - cfg.pace_target));
+}
+
 // an animal is done: armour comes off first, then it's caught, and you get acorns
 static void forest_catch(Thing *t) {
     if (t->armor) {
@@ -1108,7 +1129,7 @@ static void forest_spawn(void) {
     t->x = W - 1;
     t->born = gclock;
     t->rare = roll_rare();
-    t->speed = frand(cfg.forest_slow, cfg.forest_fast) * (1 + 0.06 * (n - 1))
+    t->speed = frand(cfg.forest_slow, cfg.forest_fast) * (1 + 0.04 * (n - 1)) * sqrt(trip.pace)
              * (kind == K_FAST ? cfg.fast_mult : kind == K_ARMOR ? cfg.armor_mult : kind == K_SHUFFLE ? 0.8 : 1);
     int len = (int)strlen(t->word);
     for (int i = 0; i < len; i++) t->order[i] = (char)i;   // the order its letters show: the first one first
@@ -1156,7 +1177,7 @@ static void forest_tick(double dt) {
     if (trip.to_spawn && gclock >= trip.spawn_next) {
         forest_spawn();
         trip.to_spawn--;
-        trip.spawn_next = gclock + fmax(1.6, 4 - 0.2 * trip.wave) * frand(0.7, 1.3);
+        trip.spawn_next = gclock + fmax(1.6, 4 - 0.2 * trip.wave) / trip.pace * frand(0.7, 1.3);
     }
     if (!trip.to_spawn && !alive) {              // the wave is over
         int bonus = trip.wave;
@@ -1217,6 +1238,7 @@ static void forest_tick(double dt) {
             t->on = 0;
             trip.lives--;
             combo_break();
+            forest_pace(cfg.pace_loss);
             trip.hit_at = gclock;
             if (blen && !strncmp(t->word, buf, (size_t)blen)) clear_buf();
             play(S_HIT, 1);
@@ -1581,7 +1603,7 @@ static void complete(void) {
     case T_TOWER: tower_build(h.idx / 10, h.idx % 10); break;
     case T_TRIP: {
         Thing *t = &trip.things[h.idx];
-        if (trip.place == PLACE_FOREST) { forest_catch(t); break; }
+        if (trip.place == PLACE_FOREST) { pace_after_catch(t); forest_catch(t); break; }
         if (t->owl) { st.owl = 1; trip.owl_found = 1; say("you tamed an owl! get a perch for it in the temple"); }
         else loot(t->word, t->rare, t->x, t->y);
         t->on = 0;
@@ -1954,7 +1976,7 @@ static void draw_trip(void) {
     char s[120];
     double left = trip.until - gclock;
     if (trip.place == PLACE_FOREST) {
-        snprintf(s, sizeof s, "the forest   wave %d   wood: %d   %.0f wpm   esc: go home", trip.wave, trip.got, trip_wpm());
+        snprintf(s, sizeof s, "the forest   wave %d   wood: %d   %.0f wpm   pace x%.1f   esc: go home", trip.wave, trip.got, trip_wpm(), trip.pace);
         put(1, 2, s, A_BOLD);
         for (int i = 0; i < (int)cfg.lives; i++) putu(1, (int)strlen(s) + 4 + 2 * i, "♥", i < trip.lives ? COLOR_PAIR(C_DANGER) | A_BOLD : DIM);
     } else if (trip.place == PLACE_SWAMP) {
