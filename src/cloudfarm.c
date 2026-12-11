@@ -1108,7 +1108,7 @@ static void forest_spawn(void) {
         while (__builtin_popcount(t->hidden) < want) t->hidden |= 1u << (1 + rand() % (len - 1));
     }
     if (kind == K_SHUFFLE) {                      // the first letter stays, the rest mixed up
-        snprintf(t->shown, WLEN, "%s", t->word);
+        memcpy(t->shown, t->word, WLEN);     // same size: a plain copy
         t->fixed = 1;
         for (int tries = 0; tries < 20 && !strcmp(t->shown, t->word); tries++)
             for (int i = len - 1; i > 1; i--) { int j = 1 + rand() % i; char c = t->shown[i]; t->shown[i] = t->shown[j]; t->shown[j] = c; }
