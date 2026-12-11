@@ -26,7 +26,7 @@
 #define MH 18
 typedef struct { const char *title, *hint; int ink; const char *rows[MH]; } Level;
 static const Level levels[] = {
-    {"first potion", "the first letter sets where it starts, the last where it ends, the length how far.", 40, {
+    {"first potion", "the first letter on the wheel is where it goes, the length is how far.", 40, {
         "############################################################",
         "#..........................................................#",
         "#..........................................................#",
@@ -86,7 +86,7 @@ static const Level levels[] = {
         "#..........................................................#",
         "############################################################",
     }},
-    {"the winding road", "down, up, down: a word that turns is worth two.", 60, {
+    {"the winding road", "down, up, down.", 60, {
         "############################################################",
         "#..............###...........................###...........#",
         "#..............###...........................###...........#",
@@ -106,7 +106,7 @@ static const Level levels[] = {
         "#..............................###.........................#",
         "############################################################",
     }},
-    {"in the nest", "the way in is from below, through the gap. a long word that turns.", 60, {
+    {"in the nest", "the way in is from below, through the gap.", 60, {
         "############################################################",
         "#.....................###..................................#",
         "#.....................###..................................#",
@@ -171,6 +171,7 @@ static int is_word(const char *s) { int i = lower_bound(s); return i < ndict && 
 
 #define STEP 2.5          // how far a letter goes
 #define DT 0.25           // path resolution
+#define NUDGE 0.45        // how much each letter pulls its way
 #define MAXPTS 512
 
 typedef struct { float x, y; } Pt;
@@ -191,21 +192,24 @@ static void make_path(int lv, Pt from, const char *w, Path *out) {
     out->end = END_OK;
     out->p[out->n++] = from;
     if (!n) return;
-    float a0 = letter_angle(w[0]), a1 = letter_angle(w[n - 1]);
-    float d = a1 - a0;
-    while (d > PI + 1e-4f) d -= 2 * PI;          // the short way round; half a turn goes clockwise
-    while (d < -PI + 1e-4f) d += 2 * PI;
-    float len = n * STEP;
-    int steps = (int)(len / DT);
+    // the first letter is the way it goes; every letter nudges it toward its own
+    float a0 = letter_angle(w[0]);
     Pt p = from;
-    for (int i = 1; i <= steps && out->n < MAXPTS; i++) {
-        float t = (i - 0.5f) / steps, a = a0 + d * t;
-        Pt q = {p.x + sinf(a) * DT, p.y - cosf(a) * DT};
-        int m = map_at(lv, q.x, q.y);
-        if (m == '#') { out->end = END_WALL; break; }
-        p = q;
-        out->p[out->n++] = p;
-        if (m == 'x') { out->end = END_BONES; break; }
+    int per = (int)(STEP / DT);
+    for (int l = 0; l < n; l++) {
+        float al = letter_angle(w[l]);
+        float vx = sinf(a0) + NUDGE * sinf(al), vy = -cosf(a0) - NUDGE * cosf(al);
+        float vl = sqrtf(vx * vx + vy * vy);
+        vx /= vl; vy /= vl;
+        for (int i = 0; i < per; i++) {
+            if (out->n >= MAXPTS) return;
+            Pt q = {p.x + vx * DT, p.y + vy * DT};
+            int m = map_at(lv, q.x, q.y);
+            if (m == '#') { out->end = END_WALL; return; }
+            p = q;
+            out->p[out->n++] = p;
+            if (m == 'x') { out->end = END_BONES; return; }
+        }
     }
 }
 
@@ -402,9 +406,9 @@ static void draw_wheel(void) {
         else if ('a' + i == last) at = COLOR_PAIR(C_MANA) | A_BOLD | A_REVERSE;
         cell(y, x, 'a' + i, at);
     }
-    put(cy + 8, cx - 15, "first letter: where it starts", COLOR_PAIR(C_GOLD));
-    put(cy + 9, cx - 15, "last letter:  where it ends", COLOR_PAIR(C_MANA));
-    put(cy + 10, cx - 15, "length:       how far", DIM);
+    put(cy + 7, cx - 15, "first letter: where it goes", COLOR_PAIR(C_GOLD));
+    put(cy + 8, cx - 15, "every letter: a nudge its way", COLOR_PAIR(C_MANA));
+    put(cy + 9, cx - 15, "length:       how far", DIM);
 }
 
 static void draw(void) {
