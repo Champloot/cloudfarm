@@ -122,24 +122,13 @@ static int bead_row(const Bead *b) {
     return r < 0 ? 0 : r >= path_rows() ? path_rows() - 1 : r;
 }
 
-static int on_path(const char *w) {
-    for (int i = 0; i < g.n; i++) if (!strcmp(g.b[i].word, w)) return 1;
-    for (int i = 0; i < g.npend; i++) if (!strcmp(g.pending[i], w)) return 1;
-    return 0;
-}
-
 // now and then a secret's animals come in together, in any order
 static void maybe_slip_in_a_secret(void) {
     if (g.npend || frand_() >= LEVELS[g.level].combo_chance) return;
-    for (int tries = 0; tries < 10; tries++) {
-        const Combo *c = &COMBOS[rand() % NCOMBOS];
-        int n = combo_size(c), clash = 0;
-        for (int i = 0; i < n; i++) clash |= on_path(c->members[i]);
-        if (clash) continue;
-        for (int i = 0; i < n; i++) g.pending[g.npend++] = c->members[i];
-        for (int i = n - 1; i > 0; i--) { int j = rand() % (i + 1); const char *t = g.pending[i]; g.pending[i] = g.pending[j]; g.pending[j] = t; }
-        return;
-    }
+    const Combo *c = &COMBOS[rand() % NCOMBOS];
+    int n = combo_size(c);
+    for (int i = 0; i < n; i++) g.pending[g.npend++] = c->members[i];
+    for (int i = n - 1; i > 0; i--) { int j = rand() % (i + 1); const char *t = g.pending[i]; g.pending[i] = g.pending[j]; g.pending[j] = t; }
 }
 
 static void spawn(double front) {                  // a new one at the back
@@ -150,10 +139,7 @@ static void spawn(double front) {                  // a new one at the back
         w = g.pending[0];
         memmove(g.pending, g.pending + 1, sizeof g.pending[0] * (size_t)--g.npend);
     } else
-        for (int tries = 0; tries < 200; tries++) {
-            w = ANIMALS[rand() % NANIMALS].word;
-            if (strlen(w) <= 8 && !on_path(w)) break;
-        }
+        w = ANIMALS[rand() % NANIMALS].word;     // few animals: they repeat, their colours tell them apart
     int ai = animal_index(w);
     Bead *b = &g.b[g.n++];
     memset(b, 0, sizeof *b);
@@ -279,8 +265,18 @@ static int targets(TargetFn f, void *ctx) {
         if (g.level > 0 && f("prev", T_PREV, 0, ctx)) return 1;
         return 0;
     }
-    for (int i = 0; i < g.n; i++) if (back_of(&g.b[i]) > -0.5 && f(g.b[i].word, T_WORD, i, ctx)) return 1;
+    for (int i = 0; i < g.n; i++) {                // a word takes the one nearest your house
+        if (back_of(&g.b[i]) <= -0.5) continue;
+        int nearer = 0;
+        for (int j = 0; j < i && !nearer; j++) nearer = !strcmp(g.b[j].word, g.b[i].word);
+        if (!nearer && f(g.b[i].word, T_WORD, i, ctx)) return 1;
+    }
     return 0;
+}
+
+static int next_to_go(int i) {                     // is this the one your word would take
+    for (int j = 0; j < i; j++) if (!strcmp(g.b[j].word, g.b[i].word)) return 0;
+    return 1;
 }
 
 typedef struct { const char *p; int kind, arg; } Hit;
@@ -413,7 +409,7 @@ static void draw(void) {
         draw_dx = (float)(fl - left);
         for (int c = 0; c < b->len - 1; c++)       // a gap of one between them
             if (left + c >= path_x0() && left + c <= path_x1()) cell(y, left + c, ' ', COLOR_PAIR(pair));
-        int mine = g.state == PLAY && blen && !strncmp(b->word, buf, (size_t)blen) ? blen : 0;
+        int mine = g.state == PLAY && blen && !strncmp(b->word, buf, (size_t)blen) && next_to_go(i) ? blen : 0;
         for (int c = 0; c < n; c++) {
             int cx = left + c + (b->len - 1 - n) / 2;
             if (cx < path_x0() || cx > path_x1()) continue;
