@@ -64,15 +64,15 @@ static void lab_to_rgb(float L, float a, float b, float *r, float *g, float *bl)
 
 typedef struct { const char *name, *what; A3 spoon; int price; } Dye;
 static const Dye dyes[] = {
-    {"weld",    "-> yellow",      {0.03f, 0.10f, 0.95f}, 1},
-    {"madder",  "-> red",         {0.06f, 0.85f, 0.65f}, 2},
-    {"indigo",  "-> blue",        {0.95f, 0.45f, 0.10f}, 3},
-    {"logwood", "-> purple",      {0.45f, 0.95f, 0.30f}, 2},
-    {"walnut",  "-> brown",       {0.28f, 0.45f, 0.70f}, 1},
-    {"iron",    "darker, greyer", {0.30f, 0.30f, 0.28f}, 1},
+    {"weld",    "-> yellow",      {0.012f, 0.040f, 0.380f}, 1},
+    {"madder",  "-> red",         {0.024f, 0.340f, 0.260f}, 1},
+    {"indigo",  "-> blue",        {0.380f, 0.180f, 0.040f}, 2},
+    {"logwood", "-> purple",      {0.180f, 0.380f, 0.120f}, 1},
+    {"walnut",  "-> brown",       {0.112f, 0.180f, 0.280f}, 1},
+    {"iron",    "darker, greyer", {0.120f, 0.120f, 0.112f}, 1},
 };
 #define NDYES ((int)(sizeof dyes / sizeof *dyes))
-#define TAU 2.5f       // seconds for the cloth to get most of the way to the vat
+#define TAU 1.6f       // seconds for the cloth to get most of the way to the vat
 
 // ---------------------------------------------------------------- the colours there are names for
 // A hue family and a lightness. Greys are their own family.
@@ -129,24 +129,23 @@ typedef struct { Cell cell; A3 col; char name[40]; } Shade;
 static Shade cat[MAXCAT];
 static int ncat;
 
-static unsigned rng_state;
-static float rng(void) { rng_state = rng_state * 1664525u + 1013904223u; return (rng_state >> 8) / 16777216.0f; }
-
-static A3 random_dyeing(float (*rnd)(void)) {
-    A3 f = {0, 0, 0};
-    int steps = 1 + (int)(rnd() * 2.6f);
-    for (int s = 0; s < steps; s++) {
-        A3 v = {0, 0, 0};
-        int kinds = 1 + (rnd() < 0.35f);
-        for (int k = 0; k < kinds; k++) {
-            int d = (int)(rnd() * (NDYES - 1));
-            v = add(v, scale(dyes[d].spoon, (float)(1 + (int)(rnd() * 4))));
-        }
-        if (rnd() < 0.25f) v = add(v, scale(dyes[NDYES - 1].spoon, (float)(1 + (int)(rnd() * 3))));
-        f = add(f, scale(v, 1 - expf(-(0.5f + rnd() * 7) / TAU)));
-    }
-    return f;
+// every simple vat: up to 8 spoons of each, at most 3 dyes, at most 14 spoons in all
+#define MAXSP 8
+static int vat_ok(const int *c) {
+    int kinds = 0, total = 0;
+    for (int d = 0; d < NDYES; d++) { kinds += c[d] > 0; total += c[d]; }
+    return total && kinds <= 3 && total <= 14;
 }
+static int next_vat(int *c) {                       // counts through them all; 0 when done
+    for (int d = 0; d < NDYES; d++) { if (++c[d] <= MAXSP) return 1; c[d] = 0; }
+    return 0;
+}
+static A3 vat_of(const int *c) {
+    A3 v = {0, 0, 0};
+    for (int d = 0; d < NDYES; d++) v = add(v, scale(dyes[d].spoon, (float)c[d]));
+    return v;
+}
+static int spoons_of(const int *c) { int t = 0; for (int d = 0; d < NDYES; d++) t += c[d]; return t; }
 
 // how far a reachable colour is from what a cell should look like: right lightness,
 // right hue, as strong as it gets up to a point
@@ -163,17 +162,20 @@ static float cell_score(Cell c, Lab l) {
     return dl + dh * 0.6f + fabsf(C - 34) * 0.4f;
 }
 
+// The catalogue: for every cell, a simple vat held to the end that looks most like its name.
+// So every colour has a recipe that gets it exactly: whole spoons, and patience.
 static void make_catalogue(void) {
     static A3 best[NHUE + 1][NLEV];
     static float bests[NHUE + 1][NLEV];
     for (int h = 0; h <= NHUE; h++) for (int l = 0; l < NLEV; l++) bests[h][l] = 1e9f;
-    rng_state = 12345;
-    for (int i = 0; i < 80000; i++) {
-        A3 f = random_dyeing(rng);
-        Lab c = lab(f);
+    int c[NDYES] = {0};
+    while (next_vat(c)) {
+        if (!vat_ok(c)) continue;
+        A3 f = vat_of(c);
+        Lab l = lab(f);
         Cell cell;
-        if (!cell_of(c, &cell)) continue;
-        float sc = cell_score(cell, c);
+        if (!cell_of(l, &cell)) continue;
+        float sc = cell_score(cell, l) + spoons_of(c) * 0.25f;     // the simpler, the better
         if (sc < bests[cell.hue][cell.lev]) { bests[cell.hue][cell.lev] = sc; best[cell.hue][cell.lev] = f; }
     }
     ncat = 0;
@@ -196,7 +198,7 @@ typedef struct { float best; A3 col; char recipe[240]; Step st[MAXSTEPS]; int ns
 
 static A3 vat, fab, fab_start;
 static int spoons[NDYES];
-static int dipping, coins = 20, served;
+static int dipping, coins = 30, served;
 static float dip_t;
 static double gclock;
 static int order;                // which colour is asked for
@@ -253,7 +255,7 @@ static void new_order(void) {
     snprintf(order_text, sizeof order_text, "%s wants %s %s for %s.",
              who[rand() % 10], cat[order].name, cloth[rand() % 4], what_for[rand() % 10]);
     order_text[0] = (char)(order_text[0] - 'a' + 'A');
-    pay = 14 + rand() % 10 + (cat[order].cell.lev >= 3 ? 4 : 0);
+    pay = 12 + rand() % 6 + cat[order].cell.lev * 3;
     fresh_cloth();
     delivered = 0;
     book_sel = order;
@@ -733,7 +735,7 @@ static void save_init(void) {
 static void save(void) {
     FILE *f = fopen(save_path, "w");
     if (!f) return;
-    fprintf(f, "coins %d\nserved %d\nvolume %.2f\n", coins, served, sound_volume);
+    fprintf(f, "dyes 2\ncoins %d\nserved %d\nvolume %.2f\n", coins, served, sound_volume);
     for (int i = 0; i < ncat; i++) {
         const Page *p = &book[i];
         if (!known(i)) continue;
@@ -755,14 +757,15 @@ static void load(void) {
     FILE *f = fopen(save_path, "r");
     if (!f) return;
     char line[1024];
-    int n;
+    int n, same_dyes = 0;            // pages written with other dyes would make other colours
     double v;
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, "dyes 2")) same_dyes = 1;
         if (sscanf(line, "coins %d", &n) == 1) coins = n;
         else if (sscanf(line, "served %d", &n) == 1) served = n;
         else if (sscanf(line, "volume %lf", &v) == 1) sound_volume = v;
-        else if (!strncmp(line, "page ", 5)) {
+        else if (!strncmp(line, "page ", 5) && same_dyes) {
             Page p = {0};
             char *b1 = strchr(line, '|'), *b2 = b1 ? strchr(b1 + 1, '|') : NULL, *b3 = b2 ? strchr(b2 + 1, '|') : NULL;
             if (!b3 || sscanf(line + 5, "%f %f %f %f", &p.best, &p.col.r, &p.col.g, &p.col.b) != 4) continue;
@@ -804,6 +807,31 @@ static Font load_font(const char *name, int px) {
     return GetFontDefault();
 }
 
+// the bot: for every colour, the simplest vat (fewest spoons, up to 3 dyes) and how near
+// a cloth held in it for 6 seconds gets
+static int check_catalogue(void) {
+    int bad = 0;
+    for (int k = 0; k < ncat; k++) {
+        float bestm = -1;
+        int bestsp[NDYES] = {0}, bestn = 99, c[NDYES] = {0};
+        while (next_vat(c)) {
+            if (!vat_ok(c)) continue;
+            A3 f = scale(vat_of(c), 1 - expf(-6 / TAU));
+            float e = delta_e(f, cat[k].col), m = 1 - (e - 3) / 27;
+            if (m > 1) m = 1;
+            int total = spoons_of(c);
+            if (m > bestm + 1e-4f || (m >= bestm - 1e-4f && total < bestn)) { bestm = m; bestn = total; memcpy(bestsp, c, sizeof c); }
+        }
+        char r[160] = "";
+        for (int d = 0; d < NDYES; d++)
+            if (bestsp[d]) { size_t l = strlen(r); snprintf(r + l, sizeof r - l, "%s%s %d", l ? " + " : "", dyes[d].name, bestsp[d]); }
+        printf("%-14s %3d%%  %s\n", cat[k].name, (int)(bestm * 100 + 0.5f), r);
+        if (bestm < 0.995f) bad++;
+    }
+    printf("%d of %d colours can't be made to 100%% with one vat held 6 seconds\n", bad, ncat);
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     save_init();
@@ -822,7 +850,8 @@ int main(int argc, char **argv) {
             }
             return 0;
         }
-        printf("usage: %s [--reset] [--colours]\n", argv[0]);
+        if (!strcmp(argv[i], "--check")) return check_catalogue();
+        printf("usage: %s [--reset] [--colours] [--check]\n", argv[0]);
         return 0;
     }
     load();
