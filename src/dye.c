@@ -233,6 +233,7 @@ static Lab trail[MAXTRAIL];      // where this cloth has been on the colour map
 static int ntrail;
 static double trail_t;
 static int hover_dye = -1;
+static double lifted_t = -10;     // when the cloth last came out: it drips a while
 
 #define ACCEPT 0.8f              // a customer takes the cloth as their colour from here
 
@@ -269,7 +270,7 @@ static int known(int i) { return book[i].best > 0; }
 // days: five customers each; dyes come to the shop one by one
 #define PER_DAY 5
 static const int unlock_day[NDYES] = {1, 1, 1, 3, 2, 4};     // weld madder indigo logwood walnut iron
-static int day = 1, today, day_earned, show_dayend, screen_title = 1, started;
+static int day = 1, today, day_earned, show_dayend, screen_title = 1, started, seen;   // seen: customers so far
 static const char *tip;
 static int unlocked(int d) { return day >= unlock_day[d]; }
 static int makeable(int i) {                    // with the dyes in the shop today
@@ -281,12 +282,13 @@ static int find_colour(const char *name) { for (int i = 0; i < ncat; i++) if (!s
 static void new_order(void) {
     tip = NULL;
     order = -1;
+    int lesson = seen++;
     // the first customers teach the trade
-    if (served == 0 && (order = find_colour("pale blue")) >= 0)
+    if (lesson == 0 && (order = find_colour("pale blue")) >= 0)
         tip = "Click indigo twice, then hold SPACE (or the mouse on the vat) until the cloth stops changing. Then deliver.";
-    else if (served == 1 && (order = find_colour("pale green")) >= 0)
+    else if (lesson == 1 && (order = find_colour("pale green")) >= 0)
         tip = "Dyes mix: yellow weld and blue indigo make green. Point at a jar to see on the map where a spoon would lead.";
-    else if (served == 2 && (order = find_colour("pale red")) >= 0)
+    else if (lesson == 2 && (order = find_colour("pale red")) >= 0)
         tip = "Accepted colours go into your notebook (N): next time one click makes them again.";
     if (order < 0) {
         // colours not in the notebook yet come more often; only what today's dyes can make
@@ -556,6 +558,15 @@ static void draw_vat(void) {
         DrawRectangle(VX - 95 + i, (int)cy, 1, (int)h, fc);
     }
     Color lc = shade(scale(vat, 1.3f));
+    float since = (float)(gclock - lifted_t);
+    if (!dipping && since < 1.5f && !blank(vat))       // drips from the hem
+        for (int i = 0; i < 6; i++) {
+            float t = fmodf(since * 1.6f + i * 0.37f, 1.0f), x = VX - 80 + (float)((i * 53) % 170);
+            float y = cy + 200 + t * (VY - cy - 200);
+            Color dc = lc;
+            dc.a = (unsigned char)(255 * (1 - since / 1.5f));
+            DrawCircle((int)x, (int)y, 3, dc);
+        }
     DrawEllipse(VX, VY, VW / 2, 32, lc);
     if (dipping) {
         float r = fmodf((float)gclock * 60, 60);
@@ -572,7 +583,7 @@ static void draw_vat(void) {
 #define MX 715
 #define MY 400
 #define MR 105
-#define CMAX 80.0f
+#define CMAX 50.0f
 #define BX 840
 #define BTOP 295
 #define BH 210
@@ -882,7 +893,7 @@ static void save(void) {
     FILE *f = open_memstream(&buf, &len);
     if (!f) return;
     fprintf(f, "dyes 2\ncoins %d\nserved %d\nvolume %.2f\n", coins, served, sound_volume);
-    if (started) fprintf(f, "started 1\nday %d\ntoday %d\nearned %d\n", day, today, day_earned);
+    if (started) fprintf(f, "started 1\nday %d\ntoday %d\nearned %d\nseen %d\n", day, today, day_earned, seen);
     for (int i = 0; i < ncat; i++) {
         const Page *p = &book[i];
         if (!known(i)) continue;
@@ -936,6 +947,7 @@ static void load(void) {
         else if (sscanf(line, "day %d", &n) == 1 && n >= 1) day = n;
         else if (sscanf(line, "today %d", &n) == 1) today = n;
         else if (sscanf(line, "earned %d", &n) == 1) day_earned = n;
+        else if (sscanf(line, "seen %d", &n) == 1) seen = n;
         else if (sscanf(line, "served %d", &n) == 1) served = n;
         else if (sscanf(line, "volume %lf", &v) == 1) sound_volume = v;
         else if (!strncmp(line, "page ", 5) && same_dyes) {
@@ -1019,7 +1031,7 @@ static int check_catalogue(void) {
 static void new_game(void) {
     memset(book, 0, sizeof book);
     coins = 30;
-    served = today = day_earned = 0;
+    served = today = day_earned = seen = 0;
     day = 1;
     started = 1;
     show_book = show_dayend = 0;
@@ -1058,7 +1070,7 @@ static void frame(void) {
         int want_dip = !delivered && !show_book && (IsKeyDown(KEY_SPACE) ||
                        (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, vat_area)));
         if (want_dip && !dipping) { dipping = 1; dip_t = 0; fab_start = fab; play(S_HIT, 1.6); }
-        if (!want_dip && dipping) { dipping = 0; end_dip(); }
+        if (!want_dip && dipping) { dipping = 0; end_dip(); lifted_t = gclock; }
         if (dipping) {
             dip_t += dt;
             fab = add(fab_start, scale(vat, 1 - expf(-dip_t / TAU)));
@@ -1097,6 +1109,29 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (!strcmp(argv[i], "--check")) return check_catalogue();
+        if (!strcmp(argv[i], "--demo")) {            // a save part way in, for screenshots
+            day = 3; started = 1; served = 12; coins = 64;
+            for (int k = 0; k < ncat; k++) {
+                if (!makeable(k) || k % 3 == 1) continue;
+                Page *pg = &book[k];
+                float t = k % 4 ? 6.0f : 3.0f;
+                A3 v = vat_of(cat[k].sp);
+                pg->col = scale(v, 1 - expf(-t / TAU));
+                float e = delta_e(pg->col, cat[k].col);
+                pg->best = fminf(1, 1 - (e - 3) / 27);
+                if (pg->best < 0.8f) pg->best = 0.8f;
+                pg->nst = 1;
+                for (int d = 0; d < NDYES; d++) pg->st[0].sp[d] = (unsigned char)cat[k].sp[d];
+                pg->st[0].dur = t;
+                char r[160] = "";
+                for (int d = 0; d < NDYES; d++)
+                    if (cat[k].sp[d]) { size_t l = strlen(r); snprintf(r + l, sizeof r - l, "%s%s %d", l ? " + " : "", dyes[d].name, cat[k].sp[d]); }
+                snprintf(pg->recipe, sizeof pg->recipe, "%s, %.1fs", r, t);
+            }
+            save();
+            printf("demo save written to %s\n", save_path);
+            return 0;
+        }
         printf("usage: %s [--reset] [--colours] [--check]\n", argv[0]);
         return 0;
     }
@@ -1111,7 +1146,7 @@ int main(int argc, char **argv) {
     canvas = LoadRenderTexture(CW, CH);
     SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
     make_wheel();
-    if (started) new_order();
+    if (started) { if (seen > 0) seen--; new_order(); }   // the same customer comes back in
     else order = find_colour("pale blue") >= 0 ? find_colour("pale blue") : 0;   // something to show behind the title
 #ifdef __EMSCRIPTEN__
     emscripten_set_main_loop(frame, 0, 1);
