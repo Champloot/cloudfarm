@@ -24,6 +24,19 @@
 
 #include "raylib.h"
 #include "sound.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+// in the browser the save lives in localStorage
+EM_JS(void, web_save, (const char *s), { try { localStorage.setItem("dyers-notebook", UTF8ToString(s)); } catch (e) {} });
+EM_JS(char *, web_load, (void), {
+    var s = null;
+    try { s = localStorage.getItem("dyers-notebook"); } catch (e) {}
+    if (s === null) return 0;
+    var n = lengthBytesUTF8(s) + 1, p = _malloc(n);
+    stringToUTF8(s, p, n);
+    return p;
+});
+#endif
 
 // ---------------------------------------------------------------- colour
 
@@ -125,7 +138,7 @@ static void name_of(A3 a, char *out, size_t n) {
 // nearest the cell's middle. Made the same way every time (its own random numbers).
 
 #define MAXCAT 128
-typedef struct { Cell cell; A3 col; char name[40]; } Shade;
+typedef struct { Cell cell; A3 col; char name[40]; int sp[NDYES]; } Shade;   // sp: a vat that makes it
 static Shade cat[MAXCAT];
 static int ncat;
 
@@ -166,6 +179,7 @@ static float cell_score(Cell c, Lab l) {
 // So every colour has a recipe that gets it exactly: whole spoons, and patience.
 static void make_catalogue(void) {
     static A3 best[NHUE + 1][NLEV];
+    static int bestsp[NHUE + 1][NLEV][NDYES];
     static float bests[NHUE + 1][NLEV];
     for (int h = 0; h <= NHUE; h++) for (int l = 0; l < NLEV; l++) bests[h][l] = 1e9f;
     int c[NDYES] = {0};
@@ -176,7 +190,7 @@ static void make_catalogue(void) {
         Cell cell;
         if (!cell_of(l, &cell)) continue;
         float sc = cell_score(cell, l) + spoons_of(c) * 0.25f;     // the simpler, the better
-        if (sc < bests[cell.hue][cell.lev]) { bests[cell.hue][cell.lev] = sc; best[cell.hue][cell.lev] = f; }
+        if (sc < bests[cell.hue][cell.lev]) { bests[cell.hue][cell.lev] = sc; best[cell.hue][cell.lev] = f; memcpy(bestsp[cell.hue][cell.lev], c, sizeof c); }
     }
     ncat = 0;
     for (int h = 0; h <= NHUE; h++)
@@ -185,6 +199,7 @@ static void make_catalogue(void) {
             Shade *s = &cat[ncat++];
             s->cell = (Cell){h, l};
             s->col = best[h][l];
+            memcpy(s->sp, bestsp[h][l], sizeof s->sp);
             cell_name(s->cell, s->name, sizeof s->name);
         }
 }
@@ -238,22 +253,51 @@ static void fresh_cloth(void) {
 }
 
 static const char *who[] = {"a tailor", "the miller's wife", "an old sailor", "the abbey", "a young knight",
-                            "a travelling player", "the baker", "a bride's mother", "the harbourmaster", "a painter"};
+                            "a travelling player", "the baker", "a bride's mother", "the harbourmaster", "a painter",
+                            "the mayor's cook", "a shy apprentice", "a puppeteer", "the lighthouse keeper", "a widow in a hurry",
+                            "two quarrelling sisters", "a bookbinder", "the duke's falconer", "a schoolteacher", "a retired pirate"};
+#define NWHO ((int)(sizeof who / sizeof *who))
 static const char *cloth[] = {"wool", "linen", "silk", "felt"};
 static const char *what_for[] = {"a winter coat", "a wedding shawl", "new sails", "an altar cloth", "a banner",
-                                 "a costume", "an apron", "ribbons", "a cloak", "curtains"};
+                                 "a costume", "an apron", "ribbons", "a cloak", "curtains",
+                                 "a kite", "a puppet's dress", "a book cover", "a hood for the falcon", "a tablecloth",
+                                 "a scarf for the cat", "the town flag", "a quilt", "a lucky sock", "a tent"};
+#define NWHAT ((int)(sizeof what_for / sizeof *what_for))
 
 static int known(int i) { return book[i].best > 0; }
 
+// days: five customers each; dyes come to the shop one by one
+#define PER_DAY 5
+static const int unlock_day[NDYES] = {1, 1, 1, 3, 2, 4};     // weld madder indigo logwood walnut iron
+static int day = 1, today, day_earned, show_dayend, screen_title = 1, started;
+static const char *tip;
+static int unlocked(int d) { return day >= unlock_day[d]; }
+static int makeable(int i) {                    // with the dyes in the shop today
+    for (int d = 0; d < NDYES; d++) if (cat[i].sp[d] && !unlocked(d)) return 0;
+    return 1;
+}
+static int find_colour(const char *name) { for (int i = 0; i < ncat; i++) if (!strcmp(cat[i].name, name)) return i; return -1; }
+
 static void new_order(void) {
-    // colours not in the notebook yet come more often
-    int w[MAXCAT], sum = 0;
-    for (int i = 0; i < ncat; i++) sum += w[i] = book[i].best >= 0.999f ? 1 : known(i) ? 2 : 4;
-    int r = rand() % sum;
-    order = 0;
-    while (r >= w[order]) r -= w[order++];
+    tip = NULL;
+    order = -1;
+    // the first customers teach the trade
+    if (served == 0 && (order = find_colour("pale blue")) >= 0)
+        tip = "Click indigo twice, then hold SPACE (or the mouse on the vat) until the cloth stops changing. Then deliver.";
+    else if (served == 1 && (order = find_colour("pale green")) >= 0)
+        tip = "Dyes mix: yellow weld and blue indigo make green. Point at a jar to see on the map where a spoon would lead.";
+    else if (served == 2 && (order = find_colour("pale red")) >= 0)
+        tip = "Accepted colours go into your notebook (N): next time one click makes them again.";
+    if (order < 0) {
+        // colours not in the notebook yet come more often; only what today's dyes can make
+        int w[MAXCAT], sum = 0;
+        for (int i = 0; i < ncat; i++) sum += w[i] = !makeable(i) ? 0 : book[i].best >= 0.999f ? 1 : known(i) ? 2 : 5;
+        int r = rand() % sum;
+        order = 0;
+        while (r >= w[order]) r -= w[order++];
+    }
     snprintf(order_text, sizeof order_text, "%s wants %s %s for %s.",
-             who[rand() % 10], cat[order].name, cloth[rand() % 4], what_for[rand() % 10]);
+             who[rand() % NWHO], cat[order].name, cloth[rand() % 4], what_for[rand() % NWHAT]);
     order_text[0] = (char)(order_text[0] - 'a' + 'A');
     pay = 12 + rand() % 6 + cat[order].cell.lev * 3;
     fresh_cloth();
@@ -290,7 +334,7 @@ static void add_step(Step s, const char *fmt, ...) {
 // ---------------------------------------------------------------- actions
 
 static void add_dye(int d) {
-    if (delivered) return;
+    if (delivered || !unlocked(d)) return;
     if (coins < dyes[d].price) { say("not enough coins for %s", dyes[d].name); play(S_TYPO, 1); return; }
     coins -= dyes[d].price;
     spoons[d]++;
@@ -389,6 +433,33 @@ static void make_again(int i) {
     play(S_CATCH, 1.0);
 }
 
+static void save(void);
+static void next_customer(void) {
+    if (today >= PER_DAY) { show_dayend = 1; return; }
+    new_order();
+    save();
+}
+static void send_away(void) {
+    if (delivered) return;
+    today++;
+    say("\"oh. never mind, then.\"");
+    play(S_HIT, 0.8);
+    delivered = 1;
+    last_match = 0;
+    next_customer();
+}
+static void new_day(void) {
+    day++;
+    today = day_earned = 0;
+    show_dayend = 0;
+    if (coins < 15) { coins = 15; say("the guild lends you a few coins to buy dye"); }
+    vat = (A3){0, 0, 0};
+    memset(spoons, 0, sizeof spoons);
+    for (int d = 0; d < NDYES; d++) if (unlock_day[d] == day) say("new at the shop: %s (%s)", dyes[d].name, dyes[d].what);
+    new_order();
+    save();
+}
+
 static void deliver(void) {
     if (delivered) return;
     if (blank(fab)) { say("the cloth is still white"); play(S_TYPO, 1); return; }
@@ -399,6 +470,8 @@ static void deliver(void) {
     if (m >= 0.999f && quality > 0.99f) got += 5;
     coins += got;
     served++;
+    today++;
+    day_earned += got;
     delivered = 1;
     Page *p = &book[order];
     int newpage = !known(order);
@@ -417,6 +490,7 @@ static void deliver(void) {
     } else if (m >= ACCEPT) say("\"yes, that's %s.\"  +%d coins", cat[order].name, got);
     else say("\"close, but it isn't %s.\"  +%d coins, nothing noted", cat[order].name, got);
     play(m >= ACCEPT ? S_CATCH : S_HIT, m >= ACCEPT ? 1.2 : 0.9);
+    save();
 }
 
 // ---------------------------------------------------------------- drawing (on a 1100 x 680 canvas)
@@ -455,7 +529,8 @@ static const Color BG = {44, 34, 28, 255}, WOOD = {92, 64, 44, 255}, WOOD_D = {6
                    PAPER = {236, 226, 206, 255}, PAGE_INK = {50, 38, 30, 255}, PDIM = {120, 100, 80, 255};
 
 static int button(Rectangle r, const char *label, Color fill, int enabled, int on_book) {
-    int over = CheckCollisionPointRec(mouse, r) && show_book == on_book;
+    int top = screen_title ? 3 : show_dayend ? 2 : show_book ? 1 : 0;
+    int over = CheckCollisionPointRec(mouse, r) && top == on_book;
     Color f = fill;
     if (!enabled) f = on_book ? (Color){205, 195, 180, 255} : (Color){70, 58, 48, 255};
     else if (over) f = (Color){(unsigned char)(f.r + (255 - f.r) / 6), (unsigned char)(f.g + (255 - f.g) / 6), (unsigned char)(f.b + (255 - f.b) / 6), 255};
@@ -636,13 +711,73 @@ static void draw_book(void) {
     if (button((Rectangle){x, y, 200, 38}, line, GOLDC, !delivered && coins >= recipe_cost(&book[show]), 1)) make_again(show);
 }
 
+static void draw_dayend(void) {
+    DrawRectangle(0, 0, CW, CH, (Color){0, 0, 0, 170});
+    Rectangle p = {290, 150, 520, 330};
+    DrawRectangleRounded(p, 0.05f, 6, PAPER);
+    char line[200];
+    snprintf(line, sizeof line, "the end of day %d", day);
+    text(line, p.x + 30, p.y + 26, 26, PAGE_INK, 1);
+    int nk = 0, np = 0;
+    for (int i = 0; i < ncat; i++) { nk += known(i); np += book[i].best >= 0.999f; }
+    snprintf(line, sizeof line, "earned today: %d coins", day_earned);
+    text(line, p.x + 30, p.y + 80, 18, PAGE_INK, 0);
+    snprintf(line, sizeof line, "coins: %d", coins);
+    text(line, p.x + 30, p.y + 108, 18, PAGE_INK, 0);
+    snprintf(line, sizeof line, "the notebook: %d of %d colours, %d perfect", nk, ncat, np);
+    text(line, p.x + 30, p.y + 136, 18, PAGE_INK, 0);
+    float y = p.y + 180;
+    for (int d = 0; d < NDYES; d++)
+        if (unlock_day[d] == day + 1) {
+            snprintf(line, sizeof line, "tomorrow a trader brings %s (%s)", dyes[d].name, dyes[d].what);
+            text(line, p.x + 30, y, 17, (Color){170, 90, 50, 255}, 1);
+            y += 26;
+        }
+    if (nk == ncat) { text("every colour is in your notebook. well dyed!", p.x + 30, y, 17, (Color){200, 150, 40, 255}, 1); y += 26; }
+    if (button((Rectangle){p.x + 30, p.y + p.height - 64, 200, 40}, "open the shop", GOLDC, 1, 2)) new_day();
+}
+
+static void new_game(void);
+static void draw_title(void) {
+    ClearBackground(BG);
+    // a line of cloths, gently moving
+    for (int i = 0; i < ncat; i++) {
+        if (cat[i].cell.lev != 2 && cat[i].cell.hue != GREY) continue;
+        if (cat[i].cell.hue == GREY) continue;
+        int k = cat[i].cell.hue;
+        float x = 95 + k * 85, y = 120 + 8 * sinf((float)gclock * 1.3f + k * 0.7f);
+        DrawRectangle((int)x - 2, 106, 64, 6, WOOD);
+        DrawRectangle((int)x, (int)y, 60, 150, shade(cat[i].col));
+    }
+    const char *t = "Dyer's Notebook";
+    Vector2 m = MeasureTextEx(bold, t, 64, 0);
+    text(t, (CW - m.x) / 2, 320, 64, INK, 1);
+    const char *sub = "a small game about colour, cloth and patience";
+    m = MeasureTextEx(font, sub, 20, 0);
+    text(sub, (CW - m.x) / 2, 398, 20, DIMC, 0);
+    char line[100];
+    if (started) snprintf(line, sizeof line, "continue (day %d)", day);
+    else snprintf(line, sizeof line, "open the shop");
+    if (button((Rectangle){CW / 2 - 130, 450, 260, 46}, line, GOLDC, 1, 3)) { screen_title = 0; if (!started) { started = 1; new_order(); } }
+    if (started && button((Rectangle){CW / 2 - 130, 506, 260, 36}, "start over (erases progress)", (Color){150, 130, 110, 255}, 1, 3)) new_game();
+    snprintf(line, sizeof line, "sound: %s (M)", sound_volume > 0 ? "on" : "off");
+    if (button((Rectangle){CW / 2 - 80, 556, 160, 32}, line, (Color){120, 100, 85, 255}, 1, 3)) sound_volume = sound_volume > 0 ? 0 : 0.5;
+    text("a game by Champloot", 24, CH - 30, 14, DIMC, 0);
+    text("fonts: DejaVu", CW - 140, CH - 30, 14, DIMC, 0);
+}
+
 static void draw(void) {
     ClearBackground(BG);
     char line[256];
-    DrawRectangleRounded((Rectangle){20, 16, CW - 40, 92}, 0.15f, 6, (Color){60, 47, 38, 255});
-    text(order_text, 36, 28, 22, INK, 1);
-    snprintf(line, sizeof line, "pays up to %d coins        coins: %d        served: %d", pay, coins, served);
-    text(line, 36, 66, 18, DIMC, 0);
+    DrawRectangleRounded((Rectangle){20, 12, CW - 40, 100}, 0.15f, 6, (Color){60, 47, 38, 255});
+    text(order_text, 36, 22, 22, INK, 1);
+    int nk = 0;
+    for (int i = 0; i < ncat; i++) nk += known(i);
+    snprintf(line, sizeof line, "pays up to %d    coins %d    day %d, customer %d of %d    notebook %d/%d",
+             pay, coins, day, today + (delivered ? 0 : 1) > PER_DAY ? PER_DAY : today + (delivered ? 0 : 1), PER_DAY, nk, ncat);
+    text(line, 36, 54, 17, DIMC, 0);
+    if (tip && !delivered) text(tip, 36, 82, 15, GOLDC, 0);
+    if (!delivered && button((Rectangle){CW - 150, 20, 114, 28}, "send away", (Color){150, 130, 110, 255}, 1, 0)) send_away();
 
     draw_vat();
 
@@ -664,8 +799,8 @@ static void draw(void) {
     if (quality < 0.99f) { snprintf(line, sizeof line, "cloth worn: pays %d%%", (int)(quality * 100 + 0.5f)); text(line, rx + 335, 220, 14, (Color){235, 120, 90, 255}, 0); }
 
     hover_dye = -1;
-    for (int d = 0; d < NDYES && !show_book; d++)
-        if (CheckCollisionPointRec(mouse, (Rectangle){36 + d * 175, 580, 160, 76})) hover_dye = d;
+    for (int d = 0; d < NDYES && !show_book && !show_dayend; d++)
+        if (unlocked(d) && CheckCollisionPointRec(mouse, (Rectangle){36 + d * 175, 580, 160, 76})) hover_dye = d;
     draw_map();
 
     float bx = 885, by = 290;
@@ -690,20 +825,28 @@ static void draw(void) {
             if (button((Rectangle){bx, y0 + 80, 95, 38}, line, (Color){190, 175, 150, 255}, coins >= recipe_cost(&book[order]), 0)) make_again(order);
             if (button((Rectangle){bx + 100, y0 + 80, 95, 38}, "deliver", GOLDC, 1, 0)) deliver();
         } else if (button((Rectangle){bx, y0 + 80, 195, 38}, "deliver", GOLDC, 1, 0)) deliver();
-    } else if (button((Rectangle){bx, y0 + 80, 195, 38}, "next customer", GOLDC, 1, 0)) new_order();
+    } else if (button((Rectangle){bx, y0 + 80, 195, 38}, today >= PER_DAY ? "close the shop" : "next customer", GOLDC, 1, 0)) next_customer();
 
     text("dyes: a click adds a spoon (point at one to see where it leads). more spoons: deeper. longer dip: closer to the vat.", 36, 556, 15, DIMC, 0);
     for (int d = 0; d < NDYES; d++) {
         float jx = 36 + d * 175, jy = 580;
         Rectangle r = {jx, jy, 160, 76};
         int over = d == hover_dye;
+        if (!unlocked(d)) {
+            DrawRectangleRounded(r, 0.2f, 6, (Color){54, 43, 36, 255});
+            DrawCircleLines((int)jx + 34, (int)jy + 38, 24, (Color){90, 74, 62, 255});
+            text("?", jx + 29, jy + 26, 22, (Color){110, 94, 80, 255}, 1);
+            snprintf(line, sizeof line, "arrives on day %d", unlock_day[d]);
+            text(line, jx + 68, jy + 28, 13, (Color){120, 104, 90, 255}, 0);
+            continue;
+        }
         DrawRectangleRounded(r, 0.2f, 6, over ? (Color){84, 66, 54, 255} : (Color){66, 52, 42, 255});
-        DrawCircle((int)jx + 34, (int)jy + 38, 24, shade(scale(dyes[d].spoon, 1.6f)));
+        DrawCircle((int)jx + 34, (int)jy + 38, 24, shade(scale(dyes[d].spoon, 4.0f)));
         DrawCircleLines((int)jx + 34, (int)jy + 38, 24, WOOD_D);
         text(dyes[d].name, jx + 68, jy + 12, 19, INK, 1);
         snprintf(line, sizeof line, "%dc  %s", dyes[d].price, dyes[d].what);
         text(line, jx + 68, jy + 40, 14, DIMC, 0);
-        if (over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) add_dye(d);
+        if (over && !show_dayend && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) add_dye(d);
     }
 
     if (msg[0] && gclock - msg_t < 5) {
@@ -711,6 +854,7 @@ static void draw(void) {
         text(msg, CW - ms.x - 30, 530, 18, GOLDC, 1);
     }
     if (show_book) draw_book();
+    if (show_dayend) draw_dayend();
 }
 
 // ---------------------------------------------------------------- save
@@ -733,9 +877,12 @@ static void save_init(void) {
 }
 
 static void save(void) {
-    FILE *f = fopen(save_path, "w");
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
     if (!f) return;
     fprintf(f, "dyes 2\ncoins %d\nserved %d\nvolume %.2f\n", coins, served, sound_volume);
+    if (started) fprintf(f, "started 1\nday %d\ntoday %d\nearned %d\n", day, today, day_earned);
     for (int i = 0; i < ncat; i++) {
         const Page *p = &book[i];
         if (!known(i)) continue;
@@ -751,11 +898,33 @@ static void save(void) {
         fprintf(f, "\n");
     }
     fclose(f);
+#ifdef __EMSCRIPTEN__
+    web_save(buf);
+#else
+    FILE *o = fopen(save_path, "w");
+    if (o) { fputs(buf, o); fclose(o); }
+#endif
+    free(buf);
 }
 
 static void load(void) {
-    FILE *f = fopen(save_path, "r");
-    if (!f) return;
+    char *text_in = NULL;
+#ifdef __EMSCRIPTEN__
+    text_in = web_load();
+#else
+    FILE *in = fopen(save_path, "r");
+    if (in) {
+        fseek(in, 0, SEEK_END);
+        long n = ftell(in);
+        fseek(in, 0, SEEK_SET);
+        text_in = calloc((size_t)n + 1, 1);
+        if (text_in && fread(text_in, 1, (size_t)n, in) != (size_t)n) text_in[0] = 0;
+        fclose(in);
+    }
+#endif
+    if (!text_in || !text_in[0]) { free(text_in); return; }
+    FILE *f = fmemopen(text_in, strlen(text_in), "r");
+    if (!f) { free(text_in); return; }
     char line[1024];
     int n, same_dyes = 0;            // pages written with other dyes would make other colours
     double v;
@@ -763,6 +932,10 @@ static void load(void) {
         line[strcspn(line, "\r\n")] = 0;
         if (!strcmp(line, "dyes 2")) same_dyes = 1;
         if (sscanf(line, "coins %d", &n) == 1) coins = n;
+        else if (sscanf(line, "started %d", &n) == 1) started = n;
+        else if (sscanf(line, "day %d", &n) == 1 && n >= 1) day = n;
+        else if (sscanf(line, "today %d", &n) == 1) today = n;
+        else if (sscanf(line, "earned %d", &n) == 1) day_earned = n;
         else if (sscanf(line, "served %d", &n) == 1) served = n;
         else if (sscanf(line, "volume %lf", &v) == 1) sound_volume = v;
         else if (!strncmp(line, "page ", 5) && same_dyes) {
@@ -790,7 +963,9 @@ static void load(void) {
         }
     }
     fclose(f);
+    free(text_in);
     if (coins < 10) coins = 10;            // never stuck without dye money
+    if (today > PER_DAY) today = PER_DAY;
 }
 
 static Font load_font(const char *name, int px) {
@@ -829,7 +1004,78 @@ static int check_catalogue(void) {
         if (bestm < 0.995f) bad++;
     }
     printf("%d of %d colours can't be made to 100%% with one vat held 6 seconds\n", bad, ncat);
+    for (int dd = 1; dd <= 4; dd++) {                // what each day's dyes can be asked for
+        int saved_day = day, n = 0;
+        day = dd;
+        for (int i = 0; i < ncat; i++) n += makeable(i);
+        day = saved_day;
+        printf("day %d: %d colours can be ordered\n", dd, n);
+    }
+    const char *firsts[] = {"pale blue", "pale green", "pale red"};
+    for (int i = 0; i < 3; i++) if (find_colour(firsts[i]) < 0) { printf("missing tutorial colour %s\n", firsts[i]); bad++; }
     return bad != 0;
+}
+
+static void new_game(void) {
+    memset(book, 0, sizeof book);
+    coins = 30;
+    served = today = day_earned = 0;
+    day = 1;
+    started = 1;
+    show_book = show_dayend = 0;
+    screen_title = 0;
+    vat = (A3){0, 0, 0};
+    memset(spoons, 0, sizeof spoons);
+    new_order();
+    save();
+}
+
+static RenderTexture2D canvas;
+static double saved_at;
+static int quit_now;
+
+static void frame(void) {
+    float dt = GetFrameTime();
+    if (dt > 0.1f) dt = 0.1f;
+    gclock += dt;
+    float sw = (float)GetScreenWidth(), sh = (float)GetScreenHeight();
+    float k = fminf(sw / CW, sh / CH), ox = (sw - CW * k) / 2, oy = (sh - CH * k) / 2;
+    Vector2 m = GetMousePosition();
+    mouse = (Vector2){(m.x - ox) / k, (m.y - oy) / k};
+
+    if (IsKeyPressed(KEY_M)) { sound_volume = sound_volume > 0 ? 0 : 0.5; SetMasterVolume((float)sound_volume); }
+    if (screen_title) {
+        if (IsKeyPressed(KEY_ENTER)) { screen_title = 0; if (!started) { started = 1; new_order(); } }
+#ifndef __EMSCRIPTEN__
+        if (IsKeyPressed(KEY_ESCAPE)) quit_now = 1;
+#endif
+    } else if (show_dayend) {
+        if (IsKeyPressed(KEY_ENTER)) new_day();
+    } else {
+        if (IsKeyPressed(KEY_ESCAPE)) { if (show_book) show_book = 0; else { screen_title = 1; save(); } }
+        if (IsKeyPressed(KEY_N)) { show_book = !show_book; book_sel = order; }
+        if (show_book && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !CheckCollisionPointRec(mouse, (Rectangle){30, 24, CW - 60, CH - 48})) show_book = 0;
+        int want_dip = !delivered && !show_book && (IsKeyDown(KEY_SPACE) ||
+                       (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, vat_area)));
+        if (want_dip && !dipping) { dipping = 1; dip_t = 0; fab_start = fab; play(S_HIT, 1.6); }
+        if (!want_dip && dipping) { dipping = 0; end_dip(); }
+        if (dipping) {
+            dip_t += dt;
+            fab = add(fab_start, scale(vat, 1 - expf(-dip_t / TAU)));
+            if (gclock - trail_t > 0.05 && ntrail < MAXTRAIL) { trail[ntrail++] = lab(fab); trail_t = gclock; }
+        }
+        if (IsKeyPressed(KEY_ENTER) && !show_book) { if (delivered) next_customer(); else deliver(); }
+    }
+    if (started && gclock - saved_at > 20) { save(); saved_at = gclock; }
+
+    BeginTextureMode(canvas);
+    if (screen_title) draw_title();
+    else draw();
+    EndTextureMode();
+    BeginDrawing();
+    ClearBackground(BLACK);
+    DrawTexturePro(canvas.texture, (Rectangle){0, 0, CW, -CH}, (Rectangle){ox, oy, CW * k, CH * k}, (Vector2){0, 0}, 0, WHITE);
+    EndDrawing();
 }
 
 int main(int argc, char **argv) {
@@ -857,47 +1103,22 @@ int main(int argc, char **argv) {
     load();
     SetTraceLogLevel(LOG_ERROR);
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
-    InitWindow(CW, CH, "dye");
+    InitWindow(CW, CH, "Dyer's Notebook");
     SetExitKey(KEY_NULL);
-    SetTargetFPS(60);
     font = load_font("DejaVuSansMono.ttf", 48);
     bold = load_font("DejaVuSansMono-Bold.ttf", 48);
     sound_open();
-    RenderTexture2D canvas = LoadRenderTexture(CW, CH);
+    canvas = LoadRenderTexture(CW, CH);
     SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
     make_wheel();
-    new_order();
-    while (!WindowShouldClose()) {
-        float dt = GetFrameTime();
-        if (dt > 0.1f) dt = 0.1f;
-        gclock += dt;
-        float sw = (float)GetScreenWidth(), sh = (float)GetScreenHeight();
-        float k = fminf(sw / CW, sh / CH), ox = (sw - CW * k) / 2, oy = (sh - CH * k) / 2;
-        Vector2 m = GetMousePosition();
-        mouse = (Vector2){(m.x - ox) / k, (m.y - oy) / k};
-
-        if (IsKeyPressed(KEY_ESCAPE)) { if (show_book) show_book = 0; else break; }
-        if (IsKeyPressed(KEY_N)) { show_book = !show_book; book_sel = order; }
-        if (show_book && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !CheckCollisionPointRec(mouse, (Rectangle){30, 24, CW - 60, CH - 48})) show_book = 0;
-        int want_dip = !delivered && !show_book && (IsKeyDown(KEY_SPACE) ||
-                       (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, vat_area)));
-        if (want_dip && !dipping) { dipping = 1; dip_t = 0; fab_start = fab; play(S_HIT, 1.6); }
-        if (!want_dip && dipping) { dipping = 0; end_dip(); }
-        if (dipping) {
-            dip_t += dt;
-            fab = add(fab_start, scale(vat, 1 - expf(-dip_t / TAU)));
-            if (gclock - trail_t > 0.05 && ntrail < MAXTRAIL) { trail[ntrail++] = lab(fab); trail_t = gclock; }
-        }
-        if (IsKeyPressed(KEY_ENTER) && !show_book) { if (delivered) new_order(); else deliver(); }
-
-        BeginTextureMode(canvas);
-        draw();
-        EndTextureMode();
-        BeginDrawing();
-        ClearBackground(BLACK);
-        DrawTexturePro(canvas.texture, (Rectangle){0, 0, CW, -CH}, (Rectangle){ox, oy, CW * k, CH * k}, (Vector2){0, 0}, 0, WHITE);
-        EndDrawing();
-    }
+    if (started) new_order();
+    else order = find_colour("pale blue") >= 0 ? find_colour("pale blue") : 0;   // something to show behind the title
+#ifdef __EMSCRIPTEN__
+    emscripten_set_main_loop(frame, 0, 1);
+#else
+    SetTargetFPS(60);
+    while (!WindowShouldClose() && !quit_now) frame();
+#endif
     save();
     sound_close();
     CloseWindow();
