@@ -1,3 +1,6 @@
+assets/common.txt: the 2000 most common English words, most common first,
+from wordfreq (same license as below).
+
 assets/words.txt: common English nouns that name a physical thing
 (an object, a substance, a plant or animal), 3 to 12 letters.
 
