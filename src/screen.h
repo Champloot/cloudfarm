@@ -109,7 +109,9 @@ static void set_font(int px) {
 }
 
 // 100 x 30 cells if the screen has room, at least 90 x 27
+static int (*fit_override)(void);                  // a game with its own window shape
 static int fit_window(void) {
+    if (fit_override) return fit_override();
     int mon = GetCurrentMonitor(), mw = GetMonitorWidth(mon), mh = GetMonitorHeight(mon) - 80;
     if (mw <= 0 || mh <= 0) { mw = 100000; mh = 100000; }
     if (90 * cell_w > mw || 27 * cell_h > mh) return 0;

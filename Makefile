@@ -8,7 +8,10 @@ CFLAGS  += -std=c11 -Wall -Wextra
 RAYLIB_CFLAGS ?= $(shell pkg-config --cflags raylib 2>/dev/null)
 RAYLIB_LIBS   ?= $(shell pkg-config --libs raylib 2>/dev/null || echo -lraylib -lGL -lm -lpthread -ldl -lrt -lX11)
 
-all: potion chain
+all: ship potion chain
+
+ship: src/ship.c src/keyboard.c src/screen.h src/sound.h
+	$(CC) $(CFLAGS) $(RAYLIB_CFLAGS) -o $@ src/ship.c src/keyboard.c $(RAYLIB_LIBS) -lm
 
 potion: src/potion.c src/screen.h src/sound.h assets/words.txt
 	$(CC) $(CFLAGS) $(RAYLIB_CFLAGS) -o $@ src/potion.c $(RAYLIB_LIBS) -lm
@@ -17,6 +20,6 @@ chain: src/game.c src/screen.h src/sound.h src/words.h
 	$(CC) $(CFLAGS) $(RAYLIB_CFLAGS) -o $@ src/game.c $(RAYLIB_LIBS) -lm
 
 clean:
-	rm -f chain potion
+	rm -f chain potion ship
 
 .PHONY: all clean
