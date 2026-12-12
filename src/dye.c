@@ -93,6 +93,11 @@ static const char *what_for[] = {"a winter coat", "a wedding shawl", "new sails"
 
 // ---------------------------------------------------------------- state
 
+#define MAXSTEPS 12
+#define MAXNOTES 64
+#define MAXTRAIL 2000
+typedef struct { A3 col; char desc[40]; char recipe[200]; int match; } Note;
+
 static A3 vat, fab, fab_start, target;
 static int spoons[NDYES];
 static int dipping, coins = 20, served, earned;
@@ -104,7 +109,14 @@ static char msg[160];
 static double msg_t = -100;
 static float best_match;         // shown after a delivery
 static int delivered;            // the order is done, waiting for the next person
-static double delivered_t;
+static float quality = 1;        // lye wears the cloth: it pays less
+static char steps[MAXSTEPS][64]; // what was done to this cloth
+static int nsteps;
+static Note notes[MAXNOTES];     // the notebook: newest first
+static int nnotes, show_notes, notes_scroll;
+static Lab trail[MAXTRAIL];      // where this cloth has been on the colour map
+static int ntrail;
+static double trail_t;
 
 static void say(const char *fmt, ...) {
     va_list ap;
@@ -116,12 +128,20 @@ static void say(const char *fmt, ...) {
 
 static float frand(void) { return rand() / (float)RAND_MAX; }
 
+static void fresh_cloth(void) {
+    fab = (A3){0, 0, 0};
+    quality = 1;
+    nsteps = 0;
+    ntrail = 0;
+    trail[ntrail++] = lab(fab);
+}
+
 static void new_order(void) {
     // make a colour by actually dyeing: then it can be made
     for (int tries = 0; tries < 500; tries++) {
         A3 f = {0, 0, 0};
-        int steps = 1 + rand() % 2;
-        for (int s = 0; s < steps; s++) {
+        int nst = 1 + rand() % 2;
+        for (int s = 0; s < nst; s++) {
             A3 v = {0, 0, 0};
             int kinds = 1 + (rand() % 3 == 0);
             for (int k = 0; k < kinds; k++) {
@@ -140,14 +160,33 @@ static void new_order(void) {
              who[rand() % 10], target_words, cloth[rand() % 4], what_for[rand() % 10]);
     order_text[0] = (char)(order_text[0] - 'a' + 'A');
     pay = 14 + rand() % 10;
-    fab = (A3){0, 0, 0};
+    fresh_cloth();
     delivered = 0;
 }
 
-static float match(void) {                  // 0..1
-    float e = delta_e(fab, target);
+static float match_of(A3 f) {               // 0..1
+    float e = delta_e(f, target);
     float m = 1 - (e - 2) / 28;
     return m < 0 ? 0 : m > 1 ? 1 : m;
+}
+static float match(void) { return match_of(fab); }
+
+static void vat_recipe(char *out, size_t n) {
+    out[0] = 0;
+    for (int d = 0; d < NDYES; d++)
+        if (spoons[d]) {
+            size_t l = strlen(out);
+            snprintf(out + l, n - l, "%s%s %d", l ? " + " : "", dyes[d].name, spoons[d]);
+        }
+    if (!out[0]) snprintf(out, n, "water");
+}
+
+static void add_step(const char *fmt, ...) {
+    if (nsteps >= MAXSTEPS) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(steps[nsteps++], sizeof steps[0], fmt, ap);
+    va_end(ap);
 }
 
 // ---------------------------------------------------------------- actions
@@ -172,23 +211,55 @@ static void new_cloth(void) {
     if (delivered) return;
     if (coins < 2) { say("a new cloth is 2 coins"); play(S_TYPO, 1); return; }
     coins -= 2;
-    fab = (A3){0, 0, 0};
+    fresh_cloth();
     say("a fresh white cloth");
     play(S_KEY, 0.9);
+}
+
+static void lye(void) {                     // takes some colour out, and wears the cloth
+    if (delivered) return;
+    if (fab.r + fab.g + fab.b < 0.01f) { say("the cloth is white already"); return; }
+    if (quality <= 0.41f) { say("the cloth is too worn for more lye"); play(S_TYPO, 1); return; }
+    if (coins < 1) { say("lye is 1 coin"); play(S_TYPO, 1); return; }
+    coins -= 1;
+    fab = scale(fab, 0.65f);
+    quality -= 0.15f;
+    add_step("lye");
+    if (ntrail < MAXTRAIL) trail[ntrail++] = lab(fab);
+    say("lye: lighter, but the cloth is worn (pays %d%%)", (int)(quality * 100 + 0.5f));
+    play(S_HIT, 1.2);
+}
+
+static void end_dip(void) {
+    if (dip_t < 0.15f) return;
+    char r[160];
+    vat_recipe(r, sizeof r);
+    add_step("%s, %.1fs", r, dip_t);
 }
 
 static void deliver(void) {
     if (delivered) return;
     if (fab.r + fab.g + fab.b < 0.01f) { say("the cloth is still white"); play(S_TYPO, 1); return; }
     best_match = match();
-    int got = (int)(pay * best_match + 0.5f);
-    if (best_match >= 0.95f) got += 5;
+    int got = (int)(pay * best_match * quality + 0.5f);
+    if (best_match >= 0.95f && quality > 0.99f) got += 5;
     coins += got;
     earned += got;
     served++;
     delivered = 1;
-    delivered_t = gclock;
-    const char *word = best_match >= 0.95f ? "perfect! a tip as well" : best_match >= 0.8f ? "lovely, thank you" :
+    // into the notebook
+    memmove(notes + 1, notes, sizeof *notes * (MAXNOTES - 1));
+    if (nnotes < MAXNOTES) nnotes++;
+    Note *n = &notes[0];
+    n->col = fab;
+    describe(fab, n->desc, sizeof n->desc);
+    n->match = (int)(best_match * 100 + 0.5f);
+    n->recipe[0] = 0;
+    for (int i = 0; i < nsteps; i++) {
+        size_t l = strlen(n->recipe);
+        snprintf(n->recipe + l, sizeof n->recipe - l, "%s%s", i ? "; then " : "", steps[i]);
+    }
+    const char *word = best_match >= 0.95f ? "perfect!" : best_match >= 0.8f ? "lovely, thank you" :
                        best_match >= 0.5f ? "hm, close enough" : "that's not what I asked for";
     say("\"%s\"  +%d coins", word, got);
     play(best_match >= 0.8f ? S_CATCH : S_HIT, best_match >= 0.8f ? 1.2 : 0.9);
@@ -209,46 +280,155 @@ static const Color BG = {44, 34, 28, 255}, WOOD = {92, 64, 44, 255}, WOOD_D = {6
                    INK = {236, 226, 206, 255}, DIMC = {160, 145, 125, 255}, GOLDC = {240, 200, 90, 255};
 
 static int button(Rectangle r, const char *label, Color fill, int enabled) {
-    int over = CheckCollisionPointRec(mouse, r);
+    int over = CheckCollisionPointRec(mouse, r) && !show_notes;
     Color f = fill;
     if (!enabled) f = (Color){70, 58, 48, 255};
     else if (over) f = (Color){(unsigned char)(f.r + (255 - f.r) / 6), (unsigned char)(f.g + (255 - f.g) / 6), (unsigned char)(f.b + (255 - f.b) / 6), 255};
     DrawRectangleRounded(r, 0.25f, 6, f);
-    Vector2 m = MeasureTextEx(bold, label, 18, 0);
-    text(label, r.x + (r.width - m.x) / 2, r.y + (r.height - m.y) / 2, 18, enabled ? (Color){30, 24, 20, 255} : DIMC, 1);
+    Vector2 m = MeasureTextEx(bold, label, 17, 0);
+    text(label, r.x + (r.width - m.x) / 2, r.y + (r.height - m.y) / 2, 17, enabled ? (Color){30, 24, 20, 255} : DIMC, 1);
     return enabled && over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
 // the vat and the cloth
-#define VX 330
+#define VX 300
 #define VY 350              // the water's surface
-#define VW 360
-static Rectangle vat_area = {VX - VW / 2, VY - 260, VW, 400};
+#define VW 340
+static Rectangle vat_area = {VX - VW / 2, VY - 240, VW, 380};
 
 static void draw_vat(void) {
     float down = dipping ? 1 - expf(-dip_t * 6) : 0;
-    // the stick and the cloth
     float cy = VY - 210 + down * 150;
-    DrawRectangle(VX - 150, (int)cy - 10, 300, 10, WOOD);
+    DrawRectangle(VX - 140, (int)cy - 10, 280, 10, WOOD);
     Color fc = shade(fab);
-    // a little wave on the cloth's hem
-    for (int i = 0; i < 200; i++) {
-        float x = VX - 100 + i;
+    for (int i = 0; i < 190; i++) {
         float h = 200 + 6 * sinf(i * 0.08f + (float)gclock * 1.5f);
-        DrawRectangle((int)x, (int)cy, 1, (int)h, fc);
+        DrawRectangle(VX - 95 + i, (int)cy, 1, (int)h, fc);
     }
-    // the vat: liquid, then the body over the cloth's lower part
     Color lc = shade(scale(vat, 1.3f));
-    DrawEllipse(VX, VY, VW / 2, 34, lc);
-    if (dipping) {                                  // ripples
+    DrawEllipse(VX, VY, VW / 2, 32, lc);
+    if (dipping) {
         float r = fmodf((float)gclock * 60, 60);
         DrawEllipseLines(VX, VY, 100 + r, 14 + r / 4, (Color){255, 255, 255, (unsigned char)(80 - r)});
     }
     DrawRectangle(VX - VW / 2, VY, VW, 130, WOOD);
     DrawEllipse(VX, VY + 130, VW / 2, 30, WOOD_D);
-    for (int k = 0; k < 3; k++) DrawRectangle(VX - VW / 2, VY + 20 + k * 42, VW, 6, WOOD_D);   // hoops
-    DrawEllipseLines(VX, VY, VW / 2, 34, WOOD_D);
-    text(dipping ? "dipping..." : "hold space (or the mouse on the vat) to dip", VX - 175, VY + 172, 16, DIMC, 0);
+    for (int k = 0; k < 3; k++) DrawRectangle(VX - VW / 2, VY + 20 + k * 42, VW, 6, WOOD_D);
+    DrawEllipseLines(VX, VY, VW / 2, 32, WOOD_D);
+    text(dipping ? "dipping..." : "hold space or the mouse on the vat to dip", VX - 170, VY + 172, 15, DIMC, 0);
+}
+
+// the colour map: round it the hue, out from the middle how strong; lightness on a bar beside it
+#define MX 715
+#define MY 400
+#define MR 105
+#define CMAX 80.0f
+#define BX 840
+#define BTOP 295
+#define BH 210
+static Texture2D wheel;
+
+static void lab_to_rgb(float L, float a, float b, float *r, float *g, float *bl) {
+    float fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+    #define FINV(t) ((t) * (t) * (t) > 0.008856f ? (t) * (t) * (t) : ((t) - 16 / 116.0f) / 7.787f)
+    float X = 0.9505f * FINV(fx), Y = FINV(fy), Z = 1.089f * FINV(fz);
+    *r = 3.2406f * X - 1.5372f * Y - 0.4986f * Z;
+    *g = -0.9689f * X + 1.8758f * Y + 0.0415f * Z;
+    *bl = 0.0557f * X - 0.2040f * Y + 1.0570f * Z;
+}
+
+static void make_wheel(void) {
+    Image im = GenImageColor(2 * MR, 2 * MR, BLANK);
+    for (int y = 0; y < 2 * MR; y++)
+        for (int x = 0; x < 2 * MR; x++) {
+            float dx = (x - MR + 0.5f) / MR, dy = (MR - y - 0.5f) / MR, d = sqrtf(dx * dx + dy * dy);
+            if (d > 1) continue;
+            float r, g, b;
+            lab_to_rgb(68, dx * CMAX, dy * CMAX, &r, &g, &b);
+            r = fminf(fmaxf(r, 0), 1); g = fminf(fmaxf(g, 0), 1); b = fminf(fmaxf(b, 0), 1);
+            unsigned char al = (unsigned char)(d > 0.97f ? (1 - d) / 0.03f * 255 : 255);
+            ImageDrawPixel(&im, x, y, (Color){(unsigned char)(to_srgb(r) * 255), (unsigned char)(to_srgb(g) * 255), (unsigned char)(to_srgb(b) * 255), al});
+        }
+    wheel = LoadTextureFromImage(im);
+    UnloadImage(im);
+}
+
+static Vector2 on_map(Lab c) {
+    float x = c.a / CMAX, y = c.b / CMAX, d = sqrtf(x * x + y * y);
+    if (d > 1) { x /= d; y /= d; }
+    return (Vector2){MX + x * MR, MY - y * MR};
+}
+static float on_bar(float L) { return BTOP + (100 - L) / 100 * BH; }
+
+static void draw_map(void) {
+    DrawTexture(wheel, MX - MR, MY - MR, (Color){255, 255, 255, 150});
+    DrawCircleLines(MX, MY, MR, WOOD_D);
+    DrawCircleLines(MX, MY, MR / 2, (Color){255, 255, 255, 30});
+    text("colour map", MX - MR, BTOP - 22, 15, DIMC, 0);
+    // lightness bar
+    for (int i = 0; i < BH; i++) {
+        float L = 100 - i * 100.0f / BH;
+        float r, g, b;
+        lab_to_rgb(L, 0, 0, &r, &g, &b);
+        unsigned char v = (unsigned char)(to_srgb(fminf(fmaxf(g, 0), 1)) * 255);
+        DrawRectangle(BX, BTOP + i, 18, 1, (Color){v, v, v, 255});
+    }
+    DrawRectangleLines(BX, BTOP, 18, BH, WOOD_D);
+    text("light", BX - 6, BTOP + BH + 4, 13, DIMC, 0);
+    // where this vat would take the cloth, if held in long enough
+    Lab now = lab(fab);
+    if (!delivered && vat.r + vat.g + vat.b > 0.001f) {
+        A3 base = dipping ? fab_start : fab;
+        float t0 = dipping ? dip_t : 0;
+        for (int i = 0; i <= 24; i++) {
+            float t = t0 + i * 0.4f;
+            A3 f = add(base, scale(vat, 1 - expf(-t / TAU)));
+            Lab c = lab(f);
+            Vector2 p = on_map(c);
+            DrawCircleV(p, i == 24 ? 4 : 2, (Color){255, 255, 255, (unsigned char)(i == 24 ? 200 : 110)});
+            if (i % 3 == 0) DrawCircle(BX + 25, (int)on_bar(c.L), 1.5f, (Color){255, 255, 255, 110});
+        }
+    }
+    // the cloth's trail
+    for (int i = 1; i < ntrail; i++) DrawLineEx(on_map(trail[i - 1]), on_map(trail[i]), 2, (Color){30, 24, 20, 220});
+    // the order: a ring; your cloth: a dot (shapes, not only colours)
+    Lab t = lab(target);
+    Vector2 tp = on_map(t);
+    DrawRing(tp, 9, 13, 0, 360, 24, (Color){20, 16, 12, 255});
+    DrawRing(tp, 10, 12, 0, 360, 24, GOLDC);
+    Vector2 yp = on_map(now);
+    DrawCircleV(yp, 7, (Color){20, 16, 12, 255});
+    DrawCircleV(yp, 5, INK);
+    // on the bar: the order to the left, you to the right
+    float ty = on_bar(t.L), yy = on_bar(now.L);
+    DrawTriangle((Vector2){BX - 12, ty - 6}, (Vector2){BX - 12, ty + 6}, (Vector2){BX - 2, ty}, GOLDC);
+    DrawTriangle((Vector2){BX + 30, yy - 6}, (Vector2){BX + 20, yy}, (Vector2){BX + 30, yy + 6}, INK);
+}
+
+static void draw_notes(void) {
+    DrawRectangle(0, 0, CW, CH, (Color){0, 0, 0, 170});
+    Rectangle p = {60, 40, CW - 120, CH - 80};
+    DrawRectangleRounded(p, 0.03f, 6, (Color){236, 226, 206, 255});
+    Color ink = {50, 38, 30, 255};
+    text("the dyer's notebook", p.x + 24, p.y + 16, 24, ink, 1);
+    text("every cloth you've delivered, and how you made it.  n or esc to close", p.x + 24, p.y + 48, 15, (Color){120, 100, 80, 255}, 0);
+    if (!nnotes) { text("nothing yet: deliver a cloth and it's written down here.", p.x + 24, p.y + 100, 18, ink, 0); return; }
+    int per = 7;
+    if (notes_scroll > nnotes - 1) notes_scroll = nnotes - 1;
+    if (notes_scroll < 0) notes_scroll = 0;
+    for (int i = notes_scroll, k = 0; i < nnotes && k < per; i++, k++) {
+        float y = p.y + 84 + k * 70;
+        DrawRectangleRounded((Rectangle){p.x + 24, y, 80, 56}, 0.15f, 6, shade(notes[i].col));
+        char line[256];
+        snprintf(line, sizeof line, "%s   (%d%% of the order)", notes[i].desc, notes[i].match);
+        text(line, p.x + 120, y + 4, 18, ink, 1);
+        // the recipe, cut to fit
+        char r[100];
+        snprintf(r, sizeof r, "%s", notes[i].recipe);
+        if (strlen(notes[i].recipe) > 95) strcpy(r + 92, "...");
+        text(r, p.x + 120, y + 30, 15, (Color){90, 72, 58, 255}, 0);
+    }
+    if (nnotes > per) text("scroll for more", p.x + p.width - 170, p.y + p.height - 30, 14, (Color){120, 100, 80, 255}, 0);
 }
 
 static void draw(void) {
@@ -259,50 +439,55 @@ static void draw(void) {
     text(order_text, 36, 28, 22, INK, 1);
     snprintf(line, sizeof line, "pays up to %d coins        coins: %d        served: %d", pay, coins, served);
     text(line, 36, 66, 18, DIMC, 0);
-    snprintf(line, sizeof line, "coins: %d", coins);
 
     draw_vat();
 
-    // right: the colour asked for, and yours
-    float rx = 640;
-    text("asked for", rx, 140, 18, DIMC, 0);
-    DrawRectangleRounded((Rectangle){rx, 164, 200, 150}, 0.08f, 6, shade(target));
-    text(target_words, rx, 320, 18, INK, 1);
-    text("your cloth", rx + 230, 140, 18, DIMC, 0);
-    DrawRectangleRounded((Rectangle){rx + 230, 164, 200, 150}, 0.08f, 6, shade(fab));
+    // right: the colour asked for, yours, and how close
+    float rx = 600;
+    text("asked for", rx, 124, 16, DIMC, 0);
+    DrawRectangleRounded((Rectangle){rx, 146, 150, 90}, 0.08f, 6, shade(target));
+    DrawRing((Vector2){rx + 140, 156}, 4, 7, 0, 360, 16, GOLDC);
+    text(target_words, rx, 242, 16, INK, 1);
+    text("your cloth", rx + 165, 124, 16, DIMC, 0);
+    DrawRectangleRounded((Rectangle){rx + 165, 146, 150, 90}, 0.08f, 6, shade(fab));
+    DrawCircle((int)rx + 305, 156, 5, INK);
     char mine[64];
     describe(fab, mine, sizeof mine);
-    text(fab.r + fab.g + fab.b < 0.01f ? "white" : mine, rx + 230, 320, 18, INK, 1);
-    if (delivered) {
-        snprintf(line, sizeof line, "match %d%%", (int)(best_match * 100 + 0.5f));
-        text(line, rx, 352, 26, best_match >= 0.8f ? GOLDC : INK, 1);
-    }
+    text(fab.r + fab.g + fab.b < 0.01f ? "white" : mine, rx + 165, 242, 16, INK, 1);
+    float m = delivered ? best_match : match();
+    snprintf(line, sizeof line, "%d%%", (int)(m * 100 + 0.5f));
+    text(line, rx + 335, 150, 40, m >= 0.8f ? GOLDC : INK, 1);
+    text(delivered ? "delivered" : "match", rx + 338, 196, 16, DIMC, 0);
+    if (quality < 0.99f) { snprintf(line, sizeof line, "cloth worn: pays %d%%", (int)(quality * 100 + 0.5f)); text(line, rx + 335, 220, 14, (Color){235, 120, 90, 255}, 0); }
 
-    // the vat's recipe
-    int y = 400;
-    text("in the vat:", rx, y, 18, DIMC, 0);
-    int x = (int)rx + 110, any = 0;
+    draw_map();
+
+    // far right: the vat and the buttons
+    float bx = 885, by = 290;
+    text("in the vat:", bx, by, 15, DIMC, 0);
+    int any = 0;
     for (int d = 0; d < NDYES; d++)
         if (spoons[d]) {
             snprintf(line, sizeof line, "%s x%d", dyes[d].name, spoons[d]);
-            text(line, (float)x, (float)y, 18, INK, 0);
-            x += (int)MeasureTextEx(font, line, 18, 0).x + 16;
+            by += 20;
+            text(line, bx, by, 16, INK, 0);
             any = 1;
         }
-    if (!any) text("clear water", (float)x, (float)y, 18, INK, 0);
-
-    // buttons on the right
-    if (button((Rectangle){rx, 440, 140, 40}, "empty vat", (Color){170, 150, 120, 255}, 1)) empty_vat();
-    if (button((Rectangle){rx + 150, 440, 140, 40}, "new cloth 2c", (Color){210, 200, 180, 255}, !delivered && coins >= 2)) new_cloth();
-    if (!delivered) { if (button((Rectangle){rx + 300, 440, 140, 40}, "deliver", GOLDC, 1)) deliver(); }
-    else if (button((Rectangle){rx + 300, 440, 140, 40}, "next", GOLDC, 1)) new_order();
+    if (!any) { by += 20; text("clear water", bx, by, 16, INK, 0); }
+    float y0 = 410;
+    if (button((Rectangle){bx, y0, 95, 34}, "empty", (Color){170, 150, 120, 255}, 1)) empty_vat();
+    if (button((Rectangle){bx + 100, y0, 95, 34}, "lye 1c", (Color){200, 170, 150, 255}, !delivered)) lye();
+    if (button((Rectangle){bx, y0 + 40, 95, 34}, "cloth 2c", (Color){210, 200, 180, 255}, !delivered && coins >= 2)) new_cloth();
+    if (button((Rectangle){bx + 100, y0 + 40, 95, 34}, "notebook", (Color){190, 175, 150, 255}, 1)) { show_notes = 1; notes_scroll = 0; }
+    if (!delivered) { if (button((Rectangle){bx, y0 + 80, 195, 38}, "deliver", GOLDC, 1)) deliver(); }
+    else if (button((Rectangle){bx, y0 + 80, 195, 38}, "next customer", GOLDC, 1)) new_order();
 
     // bottom: the dye jars
-    text("dyes (click to add a spoon):", 36, 556, 18, DIMC, 0);
+    text("dyes (click to add a spoon):", 36, 556, 16, DIMC, 0);
     for (int d = 0; d < NDYES; d++) {
-        float jx = 36 + d * 175, jy = 584;
+        float jx = 36 + d * 175, jy = 580;
         Rectangle r = {jx, jy, 160, 76};
-        int over = CheckCollisionPointRec(mouse, r);
+        int over = CheckCollisionPointRec(mouse, r) && !show_notes;
         DrawRectangleRounded(r, 0.2f, 6, over ? (Color){84, 66, 54, 255} : (Color){66, 52, 42, 255});
         DrawCircle((int)jx + 34, (int)jy + 38, 24, shade(scale(dyes[d].spoon, 1.6f)));
         DrawCircleLines((int)jx + 34, (int)jy + 38, 24, WOOD_D);
@@ -313,9 +498,10 @@ static void draw(void) {
     }
 
     if (msg[0] && gclock - msg_t < 4) {
-        Vector2 m = MeasureTextEx(bold, msg, 20, 0);
-        text(msg, CW - m.x - 30, 515, 20, GOLDC, 1);
+        Vector2 ms = MeasureTextEx(bold, msg, 18, 0);
+        text(msg, CW - ms.x - 30, 530, 18, GOLDC, 1);
     }
+    if (show_notes) draw_notes();
 }
 
 // ---------------------------------------------------------------- save
@@ -341,19 +527,35 @@ static void save(void) {
     FILE *f = fopen(save_path, "w");
     if (!f) return;
     fprintf(f, "coins %d\nserved %d\nvolume %.2f\n", coins, served, sound_volume);
+    for (int i = nnotes - 1; i >= 0; i--)             // oldest first, so loading keeps the order
+        fprintf(f, "note %.4f %.4f %.4f %d|%s|%s\n", notes[i].col.r, notes[i].col.g, notes[i].col.b, notes[i].match, notes[i].desc, notes[i].recipe);
     fclose(f);
 }
 
 static void load(void) {
     FILE *f = fopen(save_path, "r");
     if (!f) return;
-    char line[128];
+    char line[512];
     int n;
     double v;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "coins %d", &n) == 1) coins = n;
         else if (sscanf(line, "served %d", &n) == 1) served = n;
         else if (sscanf(line, "volume %lf", &v) == 1) sound_volume = v;
+        else if (!strncmp(line, "note ", 5)) {
+            Note nt = {0};
+            int mt;
+            char *bar1 = strchr(line, '|'), *bar2 = bar1 ? strchr(bar1 + 1, '|') : NULL;
+            if (!bar2 || sscanf(line + 5, "%f %f %f %d", &nt.col.r, &nt.col.g, &nt.col.b, &mt) != 4) continue;
+            nt.match = mt;
+            *bar2 = 0;
+            snprintf(nt.desc, sizeof nt.desc, "%s", bar1 + 1);
+            bar2[1 + strcspn(bar2 + 1, "\r\n")] = 0;
+            snprintf(nt.recipe, sizeof nt.recipe, "%s", bar2 + 1);
+            memmove(notes + 1, notes, sizeof *notes * (MAXNOTES - 1));
+            notes[0] = nt;
+            if (nnotes < MAXNOTES) nnotes++;
+        }
     }
     fclose(f);
     if (coins < 10) coins = 10;            // never stuck without dye money
@@ -396,6 +598,7 @@ int main(int argc, char **argv) {
     sound_open();
     RenderTexture2D canvas = LoadRenderTexture(CW, CH);
     SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
+    make_wheel();
     new_order();
     while (!WindowShouldClose()) {
         float dt = GetFrameTime();
@@ -407,16 +610,22 @@ int main(int argc, char **argv) {
         Vector2 m = GetMousePosition();
         mouse = (Vector2){(m.x - ox) / k, (m.y - oy) / k};
 
-        if (IsKeyPressed(KEY_ESCAPE)) break;
-        int want_dip = !delivered && (IsKeyDown(KEY_SPACE) ||
+        if (IsKeyPressed(KEY_ESCAPE)) { if (show_notes) show_notes = 0; else break; }
+        if (IsKeyPressed(KEY_N)) { show_notes = !show_notes; notes_scroll = 0; }
+        if (show_notes) {
+            notes_scroll -= (int)GetMouseWheelMove();
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) show_notes = 0;
+        }
+        int want_dip = !delivered && !show_notes && (IsKeyDown(KEY_SPACE) ||
                        (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, vat_area)));
         if (want_dip && !dipping) { dipping = 1; dip_t = 0; fab_start = fab; play(S_HIT, 1.6); }
-        if (!want_dip && dipping) dipping = 0;
+        if (!want_dip && dipping) { dipping = 0; end_dip(); }
         if (dipping) {
             dip_t += dt;
             fab = add(fab_start, scale(vat, 1 - expf(-dip_t / TAU)));
+            if (gclock - trail_t > 0.05 && ntrail < MAXTRAIL) { trail[ntrail++] = lab(fab); trail_t = gclock; }
         }
-        if (IsKeyPressed(KEY_ENTER)) { if (delivered) new_order(); else deliver(); }
+        if (IsKeyPressed(KEY_ENTER) && !show_notes) { if (delivered) new_order(); else deliver(); }
 
         BeginTextureMode(canvas);
         draw();
