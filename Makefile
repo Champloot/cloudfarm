@@ -28,4 +28,18 @@ chain: src/game.c src/screen.h src/sound.h src/words.h
 clean:
 	rm -f chain potion ship sixshot dye
 
-.PHONY: all clean
+.PHONY: all clean web
+
+# the browser build: make web EMSDK_RAYLIB=/path/to/raylib/src (raylib built with PLATFORM=PLATFORM_WEB)
+EMSDK_RAYLIB ?= raylib/src
+web: src/dye.c src/sound.h web/shell.html
+	mkdir -p build/web
+	emcc -O2 -std=c11 -Wall -DPLATFORM_WEB -I$(EMSDK_RAYLIB) -o build/web/index.html src/dye.c $(EMSDK_RAYLIB)/libraylib.a \
+		-sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 \
+		-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE='$$UTF8ToString,$$stringToUTF8,$$lengthBytesUTF8' -sEXPORTED_FUNCTIONS=_main,_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPF32,HEAPU8 -Wno-unused-variable \
+		--preload-file assets/DejaVuSansMono.ttf@assets/DejaVuSansMono.ttf \
+		--preload-file assets/DejaVuSansMono-Bold.ttf@assets/DejaVuSansMono-Bold.ttf \
+		--shell-file web/shell.html
+	cp assets/DejaVu-LICENSE.txt build/web/
+	cd build/web && rm -f ../dyers-notebook-web.zip && zip -q ../dyers-notebook-web.zip index.html index.js index.wasm index.data DejaVu-LICENSE.txt
+

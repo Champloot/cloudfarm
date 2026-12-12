@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dyer's Notebook</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #2c221c; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; outline: none; }
+  #loading { position: absolute; color: #ece2ce; font: 18px monospace; }
+</style>
+</head>
+<body>
+<div id="loading">mixing the dyes...</div>
+<canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+<script>
+  var Module = {
+    canvas: document.getElementById('canvas'),
+    onRuntimeInitialized: function () { document.getElementById('loading').style.display = 'none'; },
+    print: function () {}, printErr: function () {}
+  };
+  window.addEventListener('keydown', function (e) { if (e.code === 'Space') e.preventDefault(); });
+  document.getElementById('canvas').addEventListener('mousedown', function () { this.focus(); });
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
