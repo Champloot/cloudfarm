@@ -76,7 +76,8 @@ static void routes(int from, int out[NROUTES]) {   // the nearest islands
 // ---------------------------------------------------------------- the ship
 
 #define WIND_PER_MILE 20.0f   // keys it takes to sail a mile
-#define DRAIN 4.0f            // wind the sails take a second
+#define DRAIN 2.0f            // wind the sails take a second, at least
+#define GUST 15.0f            // ...and a second's worth of every this much wind saved up
 #define DRIFT 0.012f          // miles a second with no wind
 #define WIND_MAX 600.0f       // how much wind can be saved up
 
@@ -148,7 +149,7 @@ static void tick(double dt) {
     if (to < 0) return;
     float speed = DRIFT;
     if (wind > 0) {
-        float use = DRAIN * (float)dt;
+        float use = (DRAIN + wind / GUST) * (float)dt;
         if (use > wind) use = wind;
         wind -= use;
         speed = DRIFT + use / (float)dt / mile_wind();
@@ -162,6 +163,8 @@ static void tick(double dt) {
         play(S_CATCH, 1.2);
     }
 }
+
+static void typed_here(int c) { (void)c; if (counting_here) blow(1); }
 
 static int keys_a_minute(void) { int n = 0; for (int i = 0; i < 60; i++) n += kpm_hist[i]; return n; }
 
@@ -199,7 +202,6 @@ static void act(int a) {
 }
 
 static void key(int ch) {
-    if (counting_here && ch != 27) blow(1);
     if (ch == 27) { quit = 1; return; }
     if (ch >= '1' && ch <= '6') act(A_BUY + ch - '1');
     const char *shifted = "!@#$%^";
@@ -323,10 +325,10 @@ static void draw(void) {
         put(SEA + 2, 1, line, COLOR_PAIR(C_TEXT));
         if (wind <= 0) put(SEA + 2, (int)strlen(line) + 4, "calm: type to raise a wind", COLOR_PAIR(C_TRACK));
         else {
-            float secs = left * mile_wind() / DRAIN;
             int need = (int)(left * mile_wind());
-            snprintf(line + 0, sizeof line, "wind for %d more keys' worth (%d:%02d at full sail)", need, (int)secs / 60, (int)secs % 60);
-            put(SEA + 2, 50, line, DIM);
+            float knots = (DRIFT + (DRAIN + wind / GUST) / mile_wind()) * 60;
+            snprintf(line, sizeof line, "%.1f miles a minute   about %d more keys to get there", knots, need);
+            put(SEA + 2, 45, line, DIM);
         }
         if (storm_at >= 0) put(SEA + 3, 1, storms(at, to) ? "storms on this route" : "", COLOR_PAIR(C_DANGER));
     } else {                                         // in port
@@ -471,6 +473,7 @@ int main(int argc, char **argv) {
                         "      on NixOS: users.users.<you>.extraGroups = [ \"input\" ]; then log in again.\n",
                 kb_denied ? " (permission denied)" : "");
     fit_override = fit_strip;
+    any_char = typed_here;
     if (!windowed) SetConfigFlags(FLAG_WINDOW_UNDECORATED | FLAG_WINDOW_TOPMOST);
     screen_open("ship");
     sound_open();

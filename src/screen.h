@@ -169,6 +169,7 @@ static void screen_open(const char *title) {
 }
 
 // keys pressed this frame, from raylib's queue: a tap shorter than a frame is not lost
+static void (*any_char)(int c);                    // every character typed here, any language
 static unsigned char was_pressed[512];
 static int pressed(int k) { return k > 0 && k < 512 && was_pressed[k]; }
 
@@ -177,7 +178,10 @@ static void read_keys(void) {
     for (int k; (k = GetKeyPressed()) != 0;) if (k > 0 && k < 512) was_pressed[k] = 1;
     int ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     int c;
-    while ((c = GetCharPressed()) != 0) if (c >= 32 && c < 127 && !ctrl) key(c);
+    while ((c = GetCharPressed()) != 0) {
+        if (any_char) any_char(c);
+        if (c >= 32 && c < 127 && !ctrl) key(c);
+    }
     if (pressed(KEY_ESCAPE)) key(27);
     if (pressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) key(127);
     if (pressed(KEY_ENTER) || pressed(KEY_KP_ENTER)) key('\n');
