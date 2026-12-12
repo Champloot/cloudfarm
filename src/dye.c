@@ -51,12 +51,12 @@ static float delta_e(A3 x, A3 y) {
 
 typedef struct { const char *name, *what; A3 spoon; int price; } Dye;
 static const Dye dyes[] = {
-    {"weld",    "yellow",          {0.03f, 0.10f, 0.95f}, 1},
-    {"madder",  "red",             {0.06f, 0.85f, 0.65f}, 2},
-    {"indigo",  "blue",            {0.95f, 0.45f, 0.10f}, 3},
-    {"logwood", "purple",          {0.45f, 0.95f, 0.30f}, 2},
-    {"walnut",  "brown",           {0.28f, 0.45f, 0.70f}, 1},
-    {"iron",    "darkens", {0.30f, 0.30f, 0.28f}, 1},
+    {"weld",    "-> yellow",          {0.03f, 0.10f, 0.95f}, 1},
+    {"madder",  "-> red",             {0.06f, 0.85f, 0.65f}, 2},
+    {"indigo",  "-> blue",            {0.95f, 0.45f, 0.10f}, 3},
+    {"logwood", "-> purple",          {0.45f, 0.95f, 0.30f}, 2},
+    {"walnut",  "-> brown",           {0.28f, 0.45f, 0.70f}, 1},
+    {"iron",    "darker, greyer", {0.30f, 0.30f, 0.28f}, 1},
 };
 #define NDYES ((int)(sizeof dyes / sizeof *dyes))
 
@@ -96,7 +96,8 @@ static const char *what_for[] = {"a winter coat", "a wedding shawl", "new sails"
 #define MAXSTEPS 12
 #define MAXNOTES 64
 #define MAXTRAIL 2000
-typedef struct { A3 col; char desc[40]; char recipe[200]; int match; } Note;
+typedef struct { unsigned char sp[NDYES]; float dur; int lye; } Step;   // one dip, or lye
+typedef struct { A3 col; char desc[40]; char recipe[200]; int match; Step st[MAXSTEPS]; int nst; } Note;
 
 static A3 vat, fab, fab_start, target;
 static int spoons[NDYES];
@@ -112,6 +113,8 @@ static int delivered;            // the order is done, waiting for the next pers
 static float quality = 1;        // lye wears the cloth: it pays less
 static char steps[MAXSTEPS][64]; // what was done to this cloth
 static int nsteps;
+static Step st[MAXSTEPS];        // the same, to do again
+static int hover_dye = -1;
 static Note notes[MAXNOTES];     // the notebook: newest first
 static int nnotes, show_notes, notes_scroll;
 static Lab trail[MAXTRAIL];      // where this cloth has been on the colour map
@@ -224,6 +227,7 @@ static void lye(void) {                     // takes some colour out, and wears 
     coins -= 1;
     fab = scale(fab, 0.65f);
     quality -= 0.15f;
+    if (nsteps < MAXSTEPS) st[nsteps] = (Step){{0}, 0, 1};
     add_step("lye");
     if (ntrail < MAXTRAIL) trail[ntrail++] = lab(fab);
     say("lye: lighter, but the cloth is worn (pays %d%%)", (int)(quality * 100 + 0.5f));
@@ -234,7 +238,84 @@ static void end_dip(void) {
     if (dip_t < 0.15f) return;
     char r[160];
     vat_recipe(r, sizeof r);
+    if (nsteps < MAXSTEPS) {
+        st[nsteps] = (Step){{0}, dip_t, 0};
+        for (int d = 0; d < NDYES; d++) st[nsteps].sp[d] = (unsigned char)spoons[d];
+    }
     add_step("%s, %.1fs", r, dip_t);
+}
+
+static void record_note(int match_pct) {
+    char rec[200];
+    rec[0] = 0;
+    for (int i = 0; i < nsteps; i++) {
+        if (i) strncat(rec, "; then ", sizeof rec - strlen(rec) - 1);
+        strncat(rec, steps[i], sizeof rec - strlen(rec) - 1);
+    }
+    for (int i = 0; i < nnotes; i++)                  // the same recipe again: move it up
+        if (!strcmp(notes[i].recipe, rec)) {
+            memmove(notes + i, notes + i + 1, sizeof *notes * (size_t)(nnotes - i - 1));
+            nnotes--;
+            break;
+        }
+    memmove(notes + 1, notes, sizeof *notes * (MAXNOTES - 1));
+    if (nnotes < MAXNOTES) nnotes++;
+    Note *n = &notes[0];
+    memset(n, 0, sizeof *n);
+    n->col = fab;
+    describe(fab, n->desc, sizeof n->desc);
+    n->match = match_pct;
+    snprintf(n->recipe, sizeof n->recipe, "%s", rec);
+    n->nst = nsteps;
+    memcpy(n->st, st, sizeof st);
+}
+
+static void write_down(void) {
+    if (fab.r + fab.g + fab.b < 0.01f) { say("nothing to write down: the cloth is white"); return; }
+    if (!nsteps) { say("this one came from the notebook already"); return; }
+    record_note(-1);
+    say("written down in the notebook");
+    play(S_KEY, 1.2);
+}
+
+static int recipe_cost(const Note *n) {         // a cloth, and the spoons each dip needed
+    int c = 2;
+    unsigned char prev[NDYES] = {0};
+    for (int i = 0; i < n->nst; i++) {
+        const Step *s = &n->st[i];
+        if (s->lye) { c += 1; continue; }
+        int more = 1;                               // the same vat with spoons added, or a fresh one?
+        for (int d = 0; d < NDYES; d++) if (s->sp[d] < prev[d]) more = 0;
+        for (int d = 0; d < NDYES; d++) c += (more ? s->sp[d] - prev[d] : s->sp[d]) * dyes[d].price;
+        memcpy(prev, s->sp, sizeof prev);
+    }
+    return c;
+}
+
+static void make_again(int i) {
+    Note n = notes[i];
+    if (delivered) { say("take the next customer first"); play(S_TYPO, 1); return; }
+    if (!n.nst) { say("this old note has no steps to follow"); play(S_TYPO, 1); return; }
+    int c = recipe_cost(&n);
+    if (coins < c) { say("that takes %d coins", c); play(S_TYPO, 1); return; }
+    coins -= c;
+    fresh_cloth();
+    for (int k = 0; k < n.nst; k++) {
+        const Step *s = &n.st[k];
+        if (s->lye) { fab = scale(fab, 0.65f); quality -= 0.15f; }
+        else {
+            A3 v = {0, 0, 0};
+            for (int d = 0; d < NDYES; d++) v = add(v, scale(dyes[d].spoon, s->sp[d]));
+            fab = add(fab, scale(v, 1 - expf(-s->dur / TAU)));
+        }
+        trail[ntrail++] = lab(fab);
+    }
+    vat = (A3){0, 0, 0};
+    memset(spoons, 0, sizeof spoons);
+    nsteps = 0;                                     // a made-again cloth isn't written down twice
+    show_notes = 0;
+    say("made again from the notebook: %s, %d coins", n.desc, c);
+    play(S_CATCH, 1.0);
 }
 
 static void deliver(void) {
@@ -247,18 +328,7 @@ static void deliver(void) {
     earned += got;
     served++;
     delivered = 1;
-    // into the notebook
-    memmove(notes + 1, notes, sizeof *notes * (MAXNOTES - 1));
-    if (nnotes < MAXNOTES) nnotes++;
-    Note *n = &notes[0];
-    n->col = fab;
-    describe(fab, n->desc, sizeof n->desc);
-    n->match = (int)(best_match * 100 + 0.5f);
-    n->recipe[0] = 0;
-    for (int i = 0; i < nsteps; i++) {
-        size_t l = strlen(n->recipe);
-        snprintf(n->recipe + l, sizeof n->recipe - l, "%s%s", i ? "; then " : "", steps[i]);
-    }
+    if (nsteps) record_note((int)(best_match * 100 + 0.5f));   // into the notebook
     const char *word = best_match >= 0.95f ? "perfect!" : best_match >= 0.8f ? "lovely, thank you" :
                        best_match >= 0.5f ? "hm, close enough" : "that's not what I asked for";
     say("\"%s\"  +%d coins", word, got);
@@ -389,6 +459,16 @@ static void draw_map(void) {
             if (i % 3 == 0) DrawCircle(BX + 25, (int)on_bar(c.L), 1.5f, (Color){255, 255, 255, 110});
         }
     }
+    // pointing at a jar: where the vat would lead with one more spoon of it
+    if (hover_dye >= 0 && !delivered) {
+        A3 v = add(vat, dyes[hover_dye].spoon);
+        for (int i = 1; i <= 24; i++) {
+            A3 f = add(fab, scale(v, 1 - expf(-i * 0.4f / TAU)));
+            Lab c = lab(f);
+            DrawCircleV(on_map(c), i == 24 ? 5 : 2.5f, i == 24 ? GOLDC : (Color){240, 200, 90, 170});
+            if (i % 3 == 0) DrawCircle(BX + 25, (int)on_bar(c.L), 2, (Color){240, 200, 90, 170});
+        }
+    }
     // the cloth's trail
     for (int i = 1; i < ntrail; i++) DrawLineEx(on_map(trail[i - 1]), on_map(trail[i]), 2, (Color){30, 24, 20, 220});
     // the order: a ring; your cloth: a dot (shapes, not only colours)
@@ -411,7 +491,7 @@ static void draw_notes(void) {
     DrawRectangleRounded(p, 0.03f, 6, (Color){236, 226, 206, 255});
     Color ink = {50, 38, 30, 255};
     text("the dyer's notebook", p.x + 24, p.y + 16, 24, ink, 1);
-    text("every cloth you've delivered, and how you made it.  n or esc to close", p.x + 24, p.y + 48, 15, (Color){120, 100, 80, 255}, 0);
+    text("every cloth delivered or written down, and how it was made.  n or esc to close", p.x + 24, p.y + 48, 15, (Color){120, 100, 80, 255}, 0);
     if (!nnotes) { text("nothing yet: deliver a cloth and it's written down here.", p.x + 24, p.y + 100, 18, ink, 0); return; }
     int per = 7;
     if (notes_scroll > nnotes - 1) notes_scroll = nnotes - 1;
@@ -420,13 +500,23 @@ static void draw_notes(void) {
         float y = p.y + 84 + k * 70;
         DrawRectangleRounded((Rectangle){p.x + 24, y, 80, 56}, 0.15f, 6, shade(notes[i].col));
         char line[256];
-        snprintf(line, sizeof line, "%s   (%d%% of the order)", notes[i].desc, notes[i].match);
+        if (notes[i].match >= 0) snprintf(line, sizeof line, "%s   (%d%% of the order)", notes[i].desc, notes[i].match);
+        else snprintf(line, sizeof line, "%s", notes[i].desc);
         text(line, p.x + 120, y + 4, 18, ink, 1);
         // the recipe, cut to fit
         char r[100];
         snprintf(r, sizeof r, "%s", notes[i].recipe);
         if (strlen(notes[i].recipe) > 95) strcpy(r + 92, "...");
         text(r, p.x + 120, y + 30, 15, (Color){90, 72, 58, 255}, 0);
+        if (notes[i].nst) {                         // make it again
+            Rectangle b = {p.x + p.width - 190, y + 10, 166, 36};
+            int over = CheckCollisionPointRec(mouse, b), c = recipe_cost(&notes[i]), ok = coins >= c && !delivered;
+            DrawRectangleRounded(b, 0.25f, 6, !ok ? (Color){200, 190, 175, 255} : over ? (Color){250, 215, 120, 255} : GOLDC);
+            snprintf(line, sizeof line, "make again %dc", c);
+            Vector2 ms = MeasureTextEx(bold, line, 16, 0);
+            text(line, b.x + (b.width - ms.x) / 2, b.y + 9, 16, ok ? (Color){40, 30, 22, 255} : (Color){140, 125, 110, 255}, 1);
+            if (over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) make_again(i);
+        }
     }
     if (nnotes > per) text("scroll for more", p.x + p.width - 170, p.y + p.height - 30, 14, (Color){120, 100, 80, 255}, 0);
 }
@@ -460,6 +550,9 @@ static void draw(void) {
     text(delivered ? "delivered" : "match", rx + 338, 196, 16, DIMC, 0);
     if (quality < 0.99f) { snprintf(line, sizeof line, "cloth worn: pays %d%%", (int)(quality * 100 + 0.5f)); text(line, rx + 335, 220, 14, (Color){235, 120, 90, 255}, 0); }
 
+    hover_dye = -1;
+    for (int d = 0; d < NDYES && !show_notes; d++)
+        if (CheckCollisionPointRec(mouse, (Rectangle){36 + d * 175, 580, 160, 76})) hover_dye = d;
     draw_map();
 
     // far right: the vat and the buttons
@@ -479,11 +572,13 @@ static void draw(void) {
     if (button((Rectangle){bx + 100, y0, 95, 34}, "lye 1c", (Color){200, 170, 150, 255}, !delivered)) lye();
     if (button((Rectangle){bx, y0 + 40, 95, 34}, "cloth 2c", (Color){210, 200, 180, 255}, !delivered && coins >= 2)) new_cloth();
     if (button((Rectangle){bx + 100, y0 + 40, 95, 34}, "notebook", (Color){190, 175, 150, 255}, 1)) { show_notes = 1; notes_scroll = 0; }
-    if (!delivered) { if (button((Rectangle){bx, y0 + 80, 195, 38}, "deliver", GOLDC, 1)) deliver(); }
-    else if (button((Rectangle){bx, y0 + 80, 195, 38}, "next customer", GOLDC, 1)) new_order();
+    if (!delivered) {
+        if (button((Rectangle){bx, y0 + 80, 95, 38}, "write down", (Color){190, 175, 150, 255}, nsteps > 0)) write_down();
+        if (button((Rectangle){bx + 100, y0 + 80, 95, 38}, "deliver", GOLDC, 1)) deliver();
+    } else if (button((Rectangle){bx, y0 + 80, 195, 38}, "next customer", GOLDC, 1)) new_order();
 
     // bottom: the dye jars
-    text("dyes (click to add a spoon):", 36, 556, 16, DIMC, 0);
+    text("dyes: a click adds a spoon (point at one to see where it leads). more spoons: deeper. longer dip: closer to the vat.", 36, 556, 15, DIMC, 0);
     for (int d = 0; d < NDYES; d++) {
         float jx = 36 + d * 175, jy = 580;
         Rectangle r = {jx, jy, 160, 76};
@@ -528,14 +623,25 @@ static void save(void) {
     if (!f) return;
     fprintf(f, "coins %d\nserved %d\nvolume %.2f\n", coins, served, sound_volume);
     for (int i = nnotes - 1; i >= 0; i--)             // oldest first, so loading keeps the order
-        fprintf(f, "note %.4f %.4f %.4f %d|%s|%s\n", notes[i].col.r, notes[i].col.g, notes[i].col.b, notes[i].match, notes[i].desc, notes[i].recipe);
+    {
+        fprintf(f, "note %.4f %.4f %.4f %d|%s|%s|", notes[i].col.r, notes[i].col.g, notes[i].col.b, notes[i].match, notes[i].desc, notes[i].recipe);
+        for (int k = 0; k < notes[i].nst; k++) {
+            const Step *t = &notes[i].st[k];
+            if (t->lye) fprintf(f, "L;");
+            else {
+                for (int d = 0; d < NDYES; d++) fprintf(f, "%d%c", t->sp[d], d < NDYES - 1 ? ',' : '@');
+                fprintf(f, "%.2f;", t->dur);
+            }
+        }
+        fprintf(f, "\n");
+    }
     fclose(f);
 }
 
 static void load(void) {
     FILE *f = fopen(save_path, "r");
     if (!f) return;
-    char line[512];
+    char line[1024];
     int n;
     double v;
     while (fgets(line, sizeof line, f)) {
@@ -551,6 +657,22 @@ static void load(void) {
             *bar2 = 0;
             snprintf(nt.desc, sizeof nt.desc, "%s", bar1 + 1);
             bar2[1 + strcspn(bar2 + 1, "\r\n")] = 0;
+            char *bar3 = strchr(bar2 + 1, '|');
+            if (bar3) {
+                *bar3 = 0;
+                for (char *q = strtok(bar3 + 1, ";"); q && nt.nst < MAXSTEPS; q = strtok(NULL, ";")) {
+                    Step t = {{0}, 0, 0};
+                    if (*q == 'L') t.lye = 1;
+                    else {
+                        int v[6];
+                        float du;
+                        if (sscanf(q, "%d,%d,%d,%d,%d,%d@%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &du) != 7) continue;
+                        for (int d = 0; d < NDYES && d < 6; d++) t.sp[d] = (unsigned char)v[d];
+                        t.dur = du;
+                    }
+                    nt.st[nt.nst++] = t;
+                }
+            }
             snprintf(nt.recipe, sizeof nt.recipe, "%s", bar2 + 1);
             memmove(notes + 1, notes, sizeof *notes * (MAXNOTES - 1));
             notes[0] = nt;
@@ -614,7 +736,7 @@ int main(int argc, char **argv) {
         if (IsKeyPressed(KEY_N)) { show_notes = !show_notes; notes_scroll = 0; }
         if (show_notes) {
             notes_scroll -= (int)GetMouseWheelMove();
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) show_notes = 0;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !CheckCollisionPointRec(mouse, (Rectangle){60, 40, CW - 120, CH - 80})) show_notes = 0;
         }
         int want_dip = !delivered && !show_notes && (IsKeyDown(KEY_SPACE) ||
                        (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, vat_area)));
