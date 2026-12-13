@@ -590,10 +590,11 @@ static void draw_vat(void) {
 static Texture2D wheel;
 
 static void make_wheel(void) {
-    Image im = GenImageColor(2 * MR, 2 * MR, BLANK);
-    for (int y = 0; y < 2 * MR; y++)
-        for (int x = 0; x < 2 * MR; x++) {
-            float dx = (x - MR + 0.5f) / MR, dy = (MR - y - 0.5f) / MR, d = sqrtf(dx * dx + dy * dy);
+    const int Q = 4, R = MR * Q;                       // drawn finer than shown, for sharp screens
+    Image im = GenImageColor(2 * R, 2 * R, BLANK);
+    for (int y = 0; y < 2 * R; y++)
+        for (int x = 0; x < 2 * R; x++) {
+            float dx = (x - R + 0.5f) / R, dy = (R - y - 0.5f) / R, d = sqrtf(dx * dx + dy * dy);
             if (d > 1) continue;
             float r, g, b;
             lab_to_rgb(68, dx * CMAX, dy * CMAX, &r, &g, &b);
@@ -602,6 +603,8 @@ static void make_wheel(void) {
             ImageDrawPixel(&im, x, y, (Color){(unsigned char)(to_srgb(r) * 255), (unsigned char)(to_srgb(g) * 255), (unsigned char)(to_srgb(b) * 255), al});
         }
     wheel = LoadTextureFromImage(im);
+    GenTextureMipmaps(&wheel);
+    SetTextureFilter(wheel, TEXTURE_FILTER_TRILINEAR);
     UnloadImage(im);
 }
 
@@ -624,7 +627,7 @@ static void draw_path(A3 base, A3 v, float t0, Color c) {    // where vat v take
 }
 
 static void draw_map(void) {
-    DrawTexture(wheel, MX - MR, MY - MR, (Color){255, 255, 255, 150});
+    DrawTexturePro(wheel, (Rectangle){0, 0, (float)wheel.width, (float)wheel.height}, (Rectangle){MX - MR, MY - MR, 2 * MR, 2 * MR}, (Vector2){0, 0}, 0, (Color){255, 255, 255, 150});
     DrawCircleLines(MX, MY, MR, WOOD_D);
     DrawCircleLines(MX, MY, MR / 2, (Color){255, 255, 255, 30});
     text("colour map", MX - MR, BTOP - 22, 15, DIMC, 0);
@@ -750,7 +753,7 @@ static void draw_dayend(void) {
 
 static void new_game(void);
 static void draw_title(void) {
-    ClearBackground(BG);
+    DrawRectangle(0, 0, CW, CH, BG);
     // a line of cloths, gently moving
     for (int i = 0; i < ncat; i++) {
         if (cat[i].cell.lev != 2 && cat[i].cell.hue != GREY) continue;
@@ -778,7 +781,7 @@ static void draw_title(void) {
 }
 
 static void draw(void) {
-    ClearBackground(BG);
+    DrawRectangle(0, 0, CW, CH, BG);
     char line[256];
     DrawRectangleRounded((Rectangle){20, 12, CW - 40, 100}, 0.15f, 6, (Color){60, 47, 38, 255});
     text(order_text, 36, 22, 22, INK, 1);
@@ -987,7 +990,8 @@ static Font load_font(const char *name, int px) {
         snprintf(path, sizeof path, "%sassets/%s", dirs[i], name);
         if (FileExists(path)) {
             Font f = LoadFontEx(path, px, NULL, 0);
-            SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
+            GenTextureMipmaps(&f.texture);
+            SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR);
             return f;
         }
     }
@@ -1042,11 +1046,27 @@ static void new_game(void) {
     save();
 }
 
-static RenderTexture2D canvas;
 static double saved_at;
 static int quit_now;
 
+#ifdef __EMSCRIPTEN__
+EM_JS(int, page_w, (void), { return Math.round(window.innerWidth * (window.devicePixelRatio || 1)); });
+EM_JS(int, page_h, (void), { return Math.round(window.innerHeight * (window.devicePixelRatio || 1)); });
+EM_JS(void, page_fit, (void), {
+    var c = document.getElementById("canvas");
+    c.style.width = window.innerWidth + "px";
+    c.style.height = window.innerHeight + "px";
+});
+#endif
+
 static void frame(void) {
+#ifdef __EMSCRIPTEN__
+    {
+        int w = page_w(), h = page_h();
+        if (w != GetScreenWidth() || h != GetScreenHeight()) SetWindowSize(w, h);
+        page_fit();
+    }
+#endif
     float dt = GetFrameTime();
     if (dt > 0.1f) dt = 0.1f;
     gclock += dt;
@@ -1080,13 +1100,13 @@ static void frame(void) {
     }
     if (started && gclock - saved_at > 20) { save(); saved_at = gclock; }
 
-    BeginTextureMode(canvas);
+    // drawn straight onto the screen at its own resolution, the 1100x680 layout scaled to fit
+    BeginDrawing();
+    ClearBackground(BG);
+    BeginMode2D((Camera2D){{ox, oy}, {0, 0}, 0, k});
     if (screen_title) draw_title();
     else draw();
-    EndTextureMode();
-    BeginDrawing();
-    ClearBackground(BLACK);
-    DrawTexturePro(canvas.texture, (Rectangle){0, 0, CW, -CH}, (Rectangle){ox, oy, CW * k, CH * k}, (Vector2){0, 0}, 0, WHITE);
+    EndMode2D();
     EndDrawing();
 }
 
@@ -1140,11 +1160,9 @@ int main(int argc, char **argv) {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
     InitWindow(CW, CH, "Dyer's Notebook");
     SetExitKey(KEY_NULL);
-    font = load_font("DejaVuSansMono.ttf", 48);
-    bold = load_font("DejaVuSansMono-Bold.ttf", 48);
+    font = load_font("DejaVuSansMono.ttf", 96);
+    bold = load_font("DejaVuSansMono-Bold.ttf", 96);
     sound_open();
-    canvas = LoadRenderTexture(CW, CH);
-    SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
     make_wheel();
     if (started) { if (seen > 0) seen--; new_order(); }   // the same customer comes back in
     else order = find_colour("pale blue") >= 0 ? find_colour("pale blue") : 0;   // something to show behind the title
