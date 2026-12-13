@@ -6,6 +6,7 @@
 - **Uploads:** `build/dyers-notebook-web.zip` (make it with `make web`), tick **"This file will be played in the browser"**
 - **Embed options:** viewport **1100 × 680**, tick **"Fullscreen button"**; leave "Mobile friendly" off (it needs a mouse and keyboard)
 - **Cover image:** `itch/cover-630x500.png`
+- **Favicon** (the icon on the browser tab of the page): Edit game → Metadata → Promo images, `itch/icon-64.png` (or `icon-512.png`)
 - **Screenshots:** `itch/screen-dipping.png`, `itch/screen-preview.png`, `itch/screen-notebook.png`, `itch/screen-title.png`
 - **Classification:** Game · Genre: Simulation (or Puzzle) · Made with: raylib
 - **Tags:** colour, cozy, crafting, relaxing, shopkeeper, simulation, puzzle, 2D, minimalist, singleplayer
