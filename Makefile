@@ -40,6 +40,6 @@ web: src/dye.c src/sound.h web/shell.html
 		--preload-file assets/DejaVuSansMono.ttf@assets/DejaVuSansMono.ttf \
 		--preload-file assets/DejaVuSansMono-Bold.ttf@assets/DejaVuSansMono-Bold.ttf \
 		--shell-file web/shell.html
-	cp assets/DejaVu-LICENSE.txt build/web/
-	cd build/web && rm -f ../dyers-notebook-web.zip && zip -q ../dyers-notebook-web.zip index.html index.js index.wasm index.data DejaVu-LICENSE.txt
+	cp assets/DejaVu-LICENSE.txt itch/icon-64.png build/web/
+	cd build/web && rm -f ../dyers-notebook-web.zip && zip -q ../dyers-notebook-web.zip index.html index.js index.wasm index.data DejaVu-LICENSE.txt icon-64.png
 
